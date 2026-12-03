@@ -180,11 +180,12 @@ final class BlendFileReader {
         pointerSize: Int,
         le: Bool
     ) throws -> ([DNAStruct], [String: DNAStruct]) {
-        var pos = block.dataOffset
-        let end = block.dataOffset + block.size
+        let base0 = block.dataOffset
+        var pos = base0
+        let end = base0 + block.size
 
         func align4(_ p: inout Int) {
-            p = (p + 3) & ~3
+            p = base0 + (((p - base0) + 3) & ~3)
         }
 
         func readNullTerminatedStrings(count: Int) -> [String] {

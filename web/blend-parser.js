@@ -241,9 +241,10 @@
     }
 
     _parseDNA1(block) {
-      let pos = block.dataOffset;
-      const end = block.dataOffset + block.size;
-      const align4 = () => { pos = (pos + 3) & ~3; };
+      const base0 = block.dataOffset;
+      let pos = base0;
+      const end = base0 + block.size;
+      const align4 = () => { pos = base0 + (((pos - base0) + 3) & ~3); };
       const readStrings = (count) => {
         const arr = [];
         for (let i = 0; i < count; i++) {
@@ -674,6 +675,7 @@
 
   function extractModifiers(reader, obBlock, objectName) {
     const list = [];
+    const mirrorAxes = [];
     let modPtr = reader.readPtr(obBlock.dataOffset, 'Object', ['modifiers', 'first']);
     let guard = 0;
     while (modPtr !== 0n && guard++ < 32) {
@@ -681,35 +683,173 @@
       if (!modBlock) break;
       const modStruct = reader.structsByIndex[modBlock.sdnaIndex];
       const structName = modStruct ? modStruct.name : 'Modifier';
-      const modName = reader.readCString(modBlock.dataOffset, structName, ['name'])
+      const modName = reader.readCString(modBlock.dataOffset, structName, ['modifier', 'name'])
+        || reader.readCString(modBlock.dataOffset, structName, ['name'])
         || reader.readCString(modBlock.dataOffset, 'ModifierData', ['name'])
         || 'Modifier';
-      list.push({
-        objectName,
-        modifierName: modName,
-        modifierType: structName.replace(/ModifierData$/, '') || 'Modifier'
-      });
-      modPtr = reader.readPtr(modBlock.dataOffset, structName, ['next'])
+      const mode = reader.readI32(modBlock.dataOffset, structName, ['modifier', 'mode'])
+        ?? reader.readI32(modBlock.dataOffset, 'ModifierData', ['mode'])
+        ?? 1;
+      const realtimeEnabled = (mode & 1) !== 0;
+
+      if (structName === 'MirrorModifierData' && realtimeEnabled) {
+        const flag = reader.readI16(modBlock.dataOffset, 'MirrorModifierData', ['flag']) || 0;
+        const mirrorObPtr = reader.readPtr(modBlock.dataOffset, 'MirrorModifierData', ['mirror_ob']);
+        mirrorAxes.push({
+          x: (flag & 8) !== 0,
+          y: (flag & 16) !== 0,
+          z: (flag & 32) !== 0,
+          mirrorObPtr
+        });
+      } else if (realtimeEnabled) {
+        list.push({
+          objectName,
+          modifierName: modName,
+          modifierType: structName.replace(/ModifierData$/, '') || 'Modifier'
+        });
+      }
+
+      modPtr = reader.readPtr(modBlock.dataOffset, structName, ['modifier', 'next'])
+        || reader.readPtr(modBlock.dataOffset, structName, ['next'])
         || reader.readPtr(modBlock.dataOffset, 'ModifierData', ['next']);
     }
-    return list;
+    return { diagnostics: list, mirrorAxes };
   }
 
-  function buildCollectionMap(reader) {
-    const map = new Map();
+  function buildCollectionInfo(reader) {
+    const objToCollName = new Map();
+    const objToCollPtr = new Map();
+    const hiddenCollPtrs = new Set();
+
+    // Walk ViewLayer LayerCollection tree for hidden/excluded collections (flag & 1 = EXCLUDE, flag & 16 = HIDE)
+    for (const sc of (reader.blocksByCode.get('SC') || [])) {
+      const vlPtr = reader.readPtr(sc.dataOffset, 'Scene', ['view_layers', 'first']);
+      if (vlPtr === 0n) continue;
+      const vl = reader.blocksByPtr.get(vlPtr);
+      if (!vl) continue;
+
+      const walkLC = (ptr, parentHidden, depth) => {
+        let cur = ptr;
+        let guard = 0;
+        while (cur !== 0n && guard++ < 500 && depth < 32) {
+          const b = reader.blocksByPtr.get(cur);
+          if (!b) break;
+          const cPtr = reader.readPtr(b.dataOffset, 'LayerCollection', ['collection']);
+          const flag = reader.readI16(b.dataOffset, 'LayerCollection', ['flag']) || 0;
+          const isHidden = parentHidden || ((flag & 1) !== 0) || ((flag & 16) !== 0);
+          if (isHidden && cPtr !== 0n) hiddenCollPtrs.add(cPtr);
+          walkLC(reader.readPtr(b.dataOffset, 'LayerCollection', ['layer_collections', 'first']), isHidden, depth + 1);
+          cur = reader.readPtr(b.dataOffset, 'LayerCollection', ['next']);
+        }
+      };
+      walkLC(reader.readPtr(vl.dataOffset, 'ViewLayer', ['layer_collections', 'first']), false, 0);
+    }
+
     for (const grBlock of (reader.blocksByCode.get('GR') || [])) {
       const collName = stripIDPrefix(reader.readCString(grBlock.dataOffset, 'Collection', ['id', 'name']) || 'Collection');
+      const collFlag = reader.readI16(grBlock.dataOffset, 'Collection', ['flag']) || 0;
+      if ((collFlag & 1) !== 0) hiddenCollPtrs.add(grBlock.oldPtr);
+
       let itemPtr = reader.readPtr(grBlock.dataOffset, 'Collection', ['gobject', 'first']);
       let guard = 0;
       while (itemPtr !== 0n && guard++ < 2000) {
         const itemBlock = reader.blocksByPtr.get(itemPtr);
         if (!itemBlock) break;
         const obPtr = reader.readPtr(itemBlock.dataOffset, 'CollectionObject', ['ob']);
-        if (obPtr !== 0n) map.set(obPtr, collName);
+        if (obPtr !== 0n) {
+          objToCollName.set(obPtr, collName);
+          objToCollPtr.set(obPtr, grBlock.oldPtr);
+        }
         itemPtr = reader.readPtr(itemBlock.dataOffset, 'CollectionObject', ['next']);
       }
     }
-    return map;
+    return { objToCollName, objToCollPtr, hiddenCollPtrs };
+  }
+
+  function mat4MulCol(a, b) {
+    const out = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        out[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+      }
+    }
+    return out;
+  }
+
+  function buildObjectLocalMatrix(reader, obBlock) {
+    // Blender <= 4.1 serialized obmat[4][4] directly
+    const obmat = reader.readF32Array(obBlock.dataOffset, 'Object', ['obmat'], 16);
+    if (obmat) return obmat;
+
+    // Blender 4.2+ serializes loc[3], rot[3]/quat[4], size[3] (scale)
+    const loc = reader.readF32Array(obBlock.dataOffset, 'Object', ['loc'], 3) || new Float32Array([0, 0, 0]);
+    const rot = reader.readF32Array(obBlock.dataOffset, 'Object', ['rot'], 3) || new Float32Array([0, 0, 0]);
+    const scl = reader.readF32Array(obBlock.dataOffset, 'Object', ['size'], 3)
+      || reader.readF32Array(obBlock.dataOffset, 'Object', ['scale'], 3)
+      || new Float32Array([1, 1, 1]);
+    const rotmode = reader.readI16(obBlock.dataOffset, 'Object', ['rotmode']) ?? 1;
+
+    let r00, r01, r02, r10, r11, r12, r20, r21, r22;
+    if (rotmode === 0) {
+      // Quaternion (Blender order: w, x, y, z)
+      const q = reader.readF32Array(obBlock.dataOffset, 'Object', ['quat'], 4) || new Float32Array([1, 0, 0, 0]);
+      const ql = Math.hypot(q[0], q[1], q[2], q[3]) || 1;
+      const w = q[0] / ql, x = q[1] / ql, y = q[2] / ql, z = q[3] / ql;
+      r00 = 1 - 2 * (y * y + z * z); r01 = 2 * (x * y - z * w);     r02 = 2 * (x * z + y * w);
+      r10 = 2 * (x * y + z * w);     r11 = 1 - 2 * (x * x + z * z); r12 = 2 * (y * z - x * w);
+      r20 = 2 * (x * z - y * w);     r21 = 2 * (y * z + x * w);     r22 = 1 - 2 * (x * x + y * y);
+    } else {
+      // XYZ Euler (standard Blender default rotmode == 1)
+      const cx = Math.cos(rot[0]), sx = Math.sin(rot[0]);
+      const cy = Math.cos(rot[1]), sy = Math.sin(rot[1]);
+      const cz = Math.cos(rot[2]), sz = Math.sin(rot[2]);
+      r00 = cy * cz;                 r01 = sx * sy * cz - cx * sz; r02 = cx * sy * cz + sx * sz;
+      r10 = cy * sz;                 r11 = sx * sy * sz + cx * cz; r12 = cx * sy * sz - sx * cz;
+      r20 = -sy;                     r21 = sx * cy;                r22 = cx * cy;
+    }
+
+    // Column-major TRS matrix
+    return new Float32Array([
+      r00 * scl[0], r10 * scl[0], r20 * scl[0], 0,
+      r01 * scl[1], r11 * scl[1], r21 * scl[1], 0,
+      r02 * scl[2], r12 * scl[2], r22 * scl[2], 0,
+      loc[0],       loc[1],       loc[2],       1
+    ]);
+  }
+
+  function resolveWorldMatrices(reader) {
+    const obBlocks = reader.blocksByCode.get('OB') || [];
+    const localMap = new Map();
+    const obByPtr = new Map();
+    for (const b of obBlocks) {
+      obByPtr.set(b.oldPtr, b);
+      localMap.set(b.oldPtr, buildObjectLocalMatrix(reader, b));
+    }
+
+    const hasLegacyObmat = reader.fieldOffset('Object', ['obmat']) !== null;
+    if (hasLegacyObmat) return localMap;
+
+    const worldMap = new Map();
+    const computeWorld = (ptr, depth) => {
+      if (worldMap.has(ptr)) return worldMap.get(ptr);
+      const b = obByPtr.get(ptr);
+      if (!b) return new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      const local = localMap.get(ptr);
+      const parentPtr = reader.readPtr(b.dataOffset, 'Object', ['parent']);
+      if (parentPtr === 0n || !obByPtr.has(parentPtr) || depth > 24) {
+        worldMap.set(ptr, local);
+        return local;
+      }
+      const pWorld = computeWorld(parentPtr, depth + 1);
+      const parentInv = reader.readF32Array(b.dataOffset, 'Object', ['parentinv'], 16)
+        || new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      const w = mat4MulCol(mat4MulCol(pWorld, parentInv), local);
+      worldMap.set(ptr, w);
+      return w;
+    };
+
+    for (const b of obBlocks) computeWorld(b.oldPtr, 0);
+    return worldMap;
   }
 
   function extractPackedImages(reader) {
@@ -805,7 +945,8 @@
       });
     }
 
-    const collMap = buildCollectionMap(reader);
+    const { objToCollName, objToCollPtr, hiddenCollPtrs } = buildCollectionInfo(reader);
+    const worldMatrices = resolveWorldMatrices(reader);
     const meshes = [];
     const meshIndexByPtr = new Map();
     const objects = [];
@@ -814,10 +955,24 @@
 
     let accTris = 0;
     let cappedByRAMTier = false;
-    const sceneMin = [Infinity, Infinity, Infinity];
-    const sceneMax = [-Infinity, -Infinity, -Infinity];
+    const visMin = [Infinity, Infinity, Infinity];
+    const visMax = [-Infinity, -Infinity, -Infinity];
+    const allMin = [Infinity, Infinity, Infinity];
+    const allMax = [-Infinity, -Infinity, -Infinity];
     const respectVis = options.respectViewportVisibility !== false;
     const fastFan = !!options.fastFanTriangulation;
+
+    function expandBounds(lo, hi, mat, targetMin, targetMax) {
+      for (let cx = 0; cx < 2; cx++) for (let cy = 0; cy < 2; cy++) for (let cz = 0; cz < 2; cz++) {
+        const x = cx ? hi[0] : lo[0], y = cy ? hi[1] : lo[1], z = cz ? hi[2] : lo[2];
+        const wx = mat[0] * x + mat[4] * y + mat[8] * z + mat[12];
+        const wy = mat[1] * x + mat[5] * y + mat[9] * z + mat[13];
+        const wz = mat[2] * x + mat[6] * y + mat[10] * z + mat[14];
+        if (wx < targetMin[0]) targetMin[0] = wx; if (wx > targetMax[0]) targetMax[0] = wx;
+        if (wy < targetMin[1]) targetMin[1] = wy; if (wy > targetMax[1]) targetMax[1] = wy;
+        if (wz < targetMin[2]) targetMin[2] = wz; if (wz > targetMax[2]) targetMax[2] = wz;
+      }
+    }
 
     for (const obBlock of (reader.blocksByCode.get('OB') || [])) {
       const objName = stripIDPrefix(reader.readCString(obBlock.dataOffset, 'Object', ['id', 'name']) || 'Object');
@@ -826,12 +981,14 @@
       const restrictFlag = reader.readU8(obBlock.dataOffset, 'Object', ['visibility_flag'])
         ?? reader.readU8(obBlock.dataOffset, 'Object', ['restrictflag'])
         ?? 0;
-      const isViewportVisible = (restrictFlag & 1) === 0;
-      const obmat = reader.readF32Array(obBlock.dataOffset, 'Object', ['obmat'], 16)
+      const collName = objToCollName.get(obBlock.oldPtr) || 'Scene Collection';
+      const collPtr = objToCollPtr.get(obBlock.oldPtr);
+      const isCollHidden = collPtr ? hiddenCollPtrs.has(collPtr) : false;
+      const isViewportVisible = ((restrictFlag & 1) === 0) && !isCollHidden;
+      const obmat = worldMatrices.get(obBlock.oldPtr)
         || new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
-      const collName = collMap.get(obBlock.oldPtr) || 'Scene Collection';
-      const mods = extractModifiers(reader, obBlock, objName);
-      unappliedModifiers.push(...mods);
+      const { diagnostics: mods, mirrorAxes } = extractModifiers(reader, obBlock, objName);
+      if (isViewportVisible) unappliedModifiers.push(...mods);
 
       let objMatIdx = 0;
       const matSlotPtr = reader.readPtr(obBlock.dataOffset, 'Object', ['mat']);
@@ -863,18 +1020,38 @@
           }
         }
 
+        // Build primary + zero-cost Mirror modifier instances (sharing the same meshIdx!)
+        const instanceTransforms = [obmat];
+        for (const mir of mirrorAxes) {
+          const axes = [];
+          if (mir.x) axes.push([-1, 1, 1]);
+          if (mir.y) axes.push([1, -1, 1]);
+          if (mir.z) axes.push([1, 1, -1]);
+          for (const [sx, sy, sz] of axes) {
+            const curLen = instanceTransforms.length;
+            const scaleM = new Float32Array([sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, sz, 0, 0, 0, 0, 1]);
+            for (let k = 0; k < curLen && instanceTransforms.length < 8; k++) {
+              if (mir.mirrorObPtr && mir.mirrorObPtr !== 0n && worldMatrices.has(mir.mirrorObPtr)) {
+                const mw = worldMatrices.get(mir.mirrorObPtr);
+                const tx = mw[12], ty = mw[13], tz = mw[14];
+                const tPos = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, tx, ty, tz, 1]);
+                const tNeg = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -tx, -ty, -tz, 1]);
+                const mirMat = mat4MulCol(tPos, mat4MulCol(scaleM, tNeg));
+                instanceTransforms.push(mat4MulCol(mirMat, instanceTransforms[k]));
+              } else {
+                instanceTransforms.push(mat4MulCol(instanceTransforms[k], scaleM));
+              }
+            }
+          }
+        }
+
+        const visibleNow = respectVis ? isViewportVisible : true;
         if (meshIdx !== null) {
           const m = meshes[meshIdx];
           if (objMatIdx === 0) objMatIdx = m.defaultMaterialIndex;
-          const lo = m.boundsMin, hi = m.boundsMax;
-          for (let cx = 0; cx < 2; cx++) for (let cy = 0; cy < 2; cy++) for (let cz = 0; cz < 2; cz++) {
-            const x = cx ? hi[0] : lo[0], y = cy ? hi[1] : lo[1], z = cz ? hi[2] : lo[2];
-            const wx = obmat[0] * x + obmat[4] * y + obmat[8] * z + obmat[12];
-            const wy = obmat[1] * x + obmat[5] * y + obmat[9] * z + obmat[13];
-            const wz = obmat[2] * x + obmat[6] * y + obmat[10] * z + obmat[14];
-            if (wx < sceneMin[0]) sceneMin[0] = wx; if (wx > sceneMax[0]) sceneMax[0] = wx;
-            if (wy < sceneMin[1]) sceneMin[1] = wy; if (wy > sceneMax[1]) sceneMax[1] = wy;
-            if (wz < sceneMin[2]) sceneMin[2] = wz; if (wz > sceneMax[2]) sceneMax[2] = wz;
+          for (const mat of instanceTransforms) {
+            expandBounds(m.boundsMin, m.boundsMax, mat, allMin, allMax);
+            if (visibleNow) expandBounds(m.boundsMin, m.boundsMax, mat, visMin, visMax);
           }
         }
 
@@ -884,9 +1061,10 @@
           collectionName: collName,
           kind: 'mesh',
           transform: obmat,
+          instanceTransforms,
           meshIndex: meshIdx,
           materialIndex: objMatIdx,
-          isVisible: respectVis ? isViewportVisible : true,
+          isVisible: visibleNow,
           modifiers: mods
         });
       } else if (obType === 11) { // Camera
@@ -904,6 +1082,7 @@
           collectionName: collName,
           kind: 'camera',
           transform: obmat,
+          instanceTransforms: [obmat],
           meshIndex: null,
           materialIndex: 0,
           isVisible: isViewportVisible,
@@ -916,6 +1095,7 @@
           collectionName: collName,
           kind: 'light',
           transform: obmat,
+          instanceTransforms: [obmat],
           meshIndex: null,
           materialIndex: 0,
           isVisible: isViewportVisible,
@@ -924,10 +1104,8 @@
       }
     }
 
-    if (!Number.isFinite(sceneMin[0])) {
-      sceneMin[0] = -1.5; sceneMin[1] = -1.5; sceneMin[2] = -1.5;
-      sceneMax[0] =  1.5; sceneMax[1] =  1.5; sceneMax[2] =  1.5;
-    }
+    const sceneMin = Number.isFinite(visMin[0]) ? visMin : (Number.isFinite(allMin[0]) ? allMin : [-1.5, -1.5, -1.5]);
+    const sceneMax = Number.isFinite(visMax[0]) ? visMax : (Number.isFinite(allMax[0]) ? allMax : [ 1.5,  1.5,  1.5]);
 
     return {
       metadata: {

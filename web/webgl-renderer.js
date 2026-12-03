@@ -626,17 +626,20 @@
           const mat = this.scene.materials[obj.materialIndex] || this.scene.materials[0];
           const tex = this.textures.get(obj.materialIndex);
           const isSel = this.selectedObjectId === obj.id ? 1.0 : 0.0;
+          const xforms = obj.instanceTransforms || [obj.transform];
 
-          gl.uniformMatrix4fv(this.meshLocs.model, false, obj.transform);
-          gl.uniformMatrix3fv(this.meshLocs.normalMat, false, mat3NormalFromMat4(obj.transform));
           gl.uniform4fv(this.meshLocs.baseColor, mat.baseColor);
           gl.uniform4f(this.meshLocs.pbrParams, mat.metallic, mat.roughness, tex ? 1.0 : 0.0, isSel);
           gl.uniform3fv(this.meshLocs.emissive, mat.emissive);
           gl.activeTexture(gl.TEXTURE0);
           gl.bindTexture(gl.TEXTURE_2D, tex || this.fallbackTex);
-
           gl.bindVertexArray(gm.vao);
-          gl.drawElements(gl.TRIANGLES, gm.count, gm.idxType, 0);
+
+          for (const xform of xforms) {
+            gl.uniformMatrix4fv(this.meshLocs.model, false, xform);
+            gl.uniformMatrix3fv(this.meshLocs.normalMat, false, mat3NormalFromMat4(xform));
+            gl.drawElements(gl.TRIANGLES, gm.count, gm.idxType, 0);
+          }
         }
       }
 
@@ -653,7 +656,7 @@
           const gm = this.gpuMeshes[obj.meshIndex];
           if (!gm || !gm.wireVao) continue;
           const isSel = this.selectedObjectId === obj.id;
-          gl.uniformMatrix4fv(this.wireLocs.model, false, obj.transform);
+          const xforms = obj.instanceTransforms || [obj.transform];
           gl.uniform4f(
             this.wireLocs.wireColor,
             isSel ? 0.918 : 0.86,
@@ -662,7 +665,10 @@
             alpha
           );
           gl.bindVertexArray(gm.wireVao);
-          gl.drawElements(gl.LINES, gm.wireCount, gm.idxType, 0);
+          for (const xform of xforms) {
+            gl.uniformMatrix4fv(this.wireLocs.model, false, xform);
+            gl.drawElements(gl.LINES, gm.wireCount, gm.idxType, 0);
+          }
         }
         gl.disable(gl.BLEND);
       }

@@ -55,7 +55,8 @@
     let total = 0;
     for (const o of scene.objects) {
       if (o.isVisible && o.meshIndex !== null && scene.meshes[o.meshIndex]) {
-        total += scene.meshes[o.meshIndex].triangleCount;
+        const instCount = (o.instanceTransforms && o.instanceTransforms.length) || 1;
+        total += scene.meshes[o.meshIndex].triangleCount * instCount;
       }
     }
     return total;
