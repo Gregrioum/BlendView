@@ -1,0 +1,19 @@
+# Xcode & macOS
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+build/
+.DS_Store
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# SwiftPM
+.build/
+.swiftpm/
+Package.resolved
+
+# Python test artifacts
+__pycache__/
+*.pyc
+sample_test.blend
