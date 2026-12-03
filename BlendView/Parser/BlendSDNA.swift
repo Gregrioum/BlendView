@@ -403,7 +403,7 @@ final class BlendFileReader {
     func readCString(base: Int, structName: String, path: [String]) -> String? {
         guard let info = fieldOffset(in: structName, path: path) else { return nil }
         let off = base + info.offset
-        let maxLen = min(info.size, data.count - off)
+        let maxLen = min(info.field.size, data.count - off)
         guard off >= 0 && maxLen > 0 else { return nil }
         var len = 0
         while len < maxLen && data[off + len] != 0 { len += 1 }
