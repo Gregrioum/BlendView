@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  const { RAM_TIERS, detectDefaultRAMTier, parseBlendBuffer, makeBuiltInStudioScene, exportSceneToGLB } = window.BlendParser;
+  const { RAM_TIERS, detectDefaultRAMTier, parseBlendBuffer, applyHierarchyVisibility, makeBuiltInStudioScene, exportSceneToGLB } = window.BlendParser;
 
   const MATCAP_NAMES = ['Matte Clay', 'Studio Silver', 'Obsidian', 'Zebra Check'];
 
@@ -99,41 +99,113 @@
     const hasWarn = currentScene.unappliedModifiers.length > 0 || currentScene.metadata.cappedByRAMTier;
     $('warnDot').classList.toggle('hidden', !hasWarn);
 
-    // Scene Objects list
-    $('sceneCount').textContent = `${currentScene.objects.length} items`;
+    // Multi-Scene Selector (shown whenever .blend contains > 1 Scene)
+    const scenes = currentScene.scenes || [];
+    const activeSc = scenes[currentScene.activeSceneIndex] || null;
+    const scRow = $('sceneSelectorRow');
+    if (scenes.length > 1) {
+      scRow.classList.remove('hidden');
+      const sel = $('selActiveScene');
+      sel.innerHTML = scenes.map((s, i) => `<option value="${i}" ${i === currentScene.activeSceneIndex ? 'selected' : ''}>${escapeHtml(s.name)}</option>`).join('');
+    } else {
+      scRow.classList.add('hidden');
+    }
+
+    // Hierarchical Collection & Object Outliner (matches Blender Eye + Collection visibility)
+    const visibleObjs = currentScene.objects.filter(o => o.isVisible).length;
+    const linkedObjs = currentScene.objects.filter(o => o.inActiveScene !== false).length;
+    $('sceneCount').textContent = `${visibleObjs}/${linkedObjs} visible`;
+
     const listEl = $('layerList');
     listEl.innerHTML = '';
 
-    for (const obj of currentScene.objects) {
-      const row = document.createElement('div');
-      row.className = 'layer-row' + (renderer.selectedObjectId === obj.id ? ' selected' : '');
-      const icon = obj.kind === 'camera' ? '&#9673;' : obj.kind === 'light' ? '&#9728;' : '&#9651;';
+    const objById = new Map(currentScene.objects.map(o => [o.id, o]));
+    if (activeSc && activeSc.collections.length > 0) {
+      const collById = new Map(activeSc.collections.map(c => [c.id, c]));
+      const isCollChainVisible = (cid) => {
+        const c = collById.get(cid);
+        if (!c) return true;
+        return c.isVisible && (c.parentId ? isCollChainVisible(c.parentId) : true);
+      };
+      const isParentCollapsed = (cid) => {
+        let cur = collById.get(cid);
+        while (cur && cur.parentId) {
+          const p = collById.get(cur.parentId);
+          if (p && p.isCollapsed) return true;
+          cur = p;
+        }
+        return false;
+      };
 
-      row.innerHTML = `
-        <div class="layer-left">
-          <div class="layer-badge">${icon}</div>
-          <div style="min-width:0;">
-            <div class="layer-name"></div>
-            <div class="layer-coll"></div>
+      for (const coll of activeSc.collections) {
+        if (isParentCollapsed(coll.id)) continue;
+        // Skip empty root Scene Collection header if it has child collections and no direct objects
+        const hasChildColls = activeSc.collections.some(c => c.parentId === coll.id);
+        if (coll.depth === 0 && coll.objectIds.length === 0 && hasChildColls) continue;
+
+        const chainVis = isCollChainVisible(coll.id);
+        const displayDepth = Math.max(0, coll.depth - (activeSc.collections[0].depth === 0 && activeSc.collections[0].objectIds.length === 0 ? 1 : 0));
+
+        const cRow = document.createElement('div');
+        cRow.className = 'coll-row' + (chainVis ? '' : ' dimmed');
+        cRow.style.marginLeft = `${displayDepth * 12}px`;
+        cRow.innerHTML = `
+          <div class="coll-left">
+            <span class="coll-chev">${coll.isCollapsed ? '&#9656;' : '&#9662;'}</span>
+            <span style="color:${chainVis ? 'var(--accent)' : 'var(--text-muted)'};">&#9707;</span>
+            <span class="coll-name" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
           </div>
-        </div>
-        <button class="eye-btn ${obj.isVisible ? '' : 'off'}" title="Toggle visibility">${obj.isVisible ? '&#128065;' : '&#10005;'}</button>
-      `;
-      row.querySelector('.layer-name').textContent = obj.name;
-      row.querySelector('.layer-coll').textContent = obj.collectionName;
+          <button class="eye-btn ${coll.isVisible ? '' : 'off'}" title="Toggle Collection visibility">${coll.isVisible ? '&#128065;' : '&#10005;'}</button>
+        `;
+        cRow.querySelector('.coll-name').textContent = coll.name;
+        cRow.addEventListener('click', (e) => {
+          if (e.target.closest('.eye-btn')) return;
+          coll.isCollapsed = !coll.isCollapsed;
+          syncSceneUI();
+        });
+        cRow.querySelector('.eye-btn').addEventListener('click', (e) => {
+          e.stopPropagation();
+          coll.isVisible = !coll.isVisible;
+          applyHierarchyVisibility(currentScene);
+          syncSceneUI();
+        });
+        listEl.appendChild(cRow);
 
-      row.addEventListener('click', (e) => {
-        if (e.target.closest('.eye-btn')) return;
-        renderer.selectedObjectId = (renderer.selectedObjectId === obj.id) ? null : obj.id;
-        syncSceneUI();
-      });
+        if (!coll.isCollapsed) {
+          for (const oid of coll.objectIds) {
+            const obj = objById.get(oid);
+            if (!obj) continue;
+            const row = document.createElement('div');
+            row.className = 'layer-row'
+              + (renderer.selectedObjectId === obj.id ? ' selected' : '')
+              + (obj.isVisible ? '' : ' dimmed');
+            row.style.marginLeft = `${(displayDepth + 1) * 12}px`;
+            const icon = obj.kind === 'camera' ? '&#9673;' : obj.kind === 'light' ? '&#9728;' : '&#9651;';
 
-      row.querySelector('.eye-btn').addEventListener('click', (e) => {
-        e.stopPropagation();
-        obj.isVisible = !obj.isVisible;
-        syncSceneUI();
-      });
-      listEl.appendChild(row);
+            row.innerHTML = `
+              <div class="layer-left">
+                <div class="layer-badge">${icon}</div>
+                <div class="layer-name"></div>
+              </div>
+              <button class="eye-btn ${obj.selfVisible ? '' : 'off'}" title="Toggle Object visibility">${obj.selfVisible ? '&#128065;' : '&#10005;'}</button>
+            `;
+            row.querySelector('.layer-name').textContent = obj.name;
+
+            row.addEventListener('click', (e) => {
+              if (e.target.closest('.eye-btn')) return;
+              renderer.selectedObjectId = (renderer.selectedObjectId === obj.id) ? null : obj.id;
+              syncSceneUI();
+            });
+            row.querySelector('.eye-btn').addEventListener('click', (e) => {
+              e.stopPropagation();
+              activeSc.selfVisByObjId[obj.id] = !obj.selfVisible;
+              applyHierarchyVisibility(currentScene);
+              syncSceneUI();
+            });
+            listEl.appendChild(row);
+          }
+        }
+      }
     }
 
     // Modifiers summary in Scene Card (Live Evaluated vs Blender-only GeoNodes)
@@ -425,6 +497,13 @@
   $('btnDoneSettings').addEventListener('click', () => { showSettings = false; syncPanels(); });
   $('btnExitZen').addEventListener('click', () => { isZenMode = false; syncPanels(); });
   $('toastClose').addEventListener('click', () => $('toast').classList.add('hidden'));
+  $('selActiveScene').addEventListener('change', (e) => {
+    currentScene.activeSceneIndex = Number(e.target.value) || 0;
+    applyHierarchyVisibility(currentScene);
+    renderer.frameEntireScene();
+    syncSceneUI();
+    renderAxisOrb();
+  });
 
   // Settings Tabs
   document.querySelectorAll('.ptab').forEach(tabBtn => {

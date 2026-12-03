@@ -149,15 +149,28 @@
     .card-title { font-size: 14px; font-weight: 700; }
     .card-sub { font-size: 11.5px; color: var(--text-muted); }
     .layer-list {
-      max-height: 255px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px;
+      max-height: 320px; overflow-y: auto; display: flex; flex-direction: column; gap: 3px;
       padding-right: 2px;
     }
+    .coll-row {
+      padding: 6px 8px; border-radius: 10px; display: flex; align-items: center; justify-content: space-between;
+      gap: 6px; cursor: pointer; background: rgba(255, 255, 255, 0.04);
+    }
+    .coll-row:hover { background: rgba(255, 255, 255, 0.09); }
+    .coll-row.dimmed { opacity: 0.48; }
+    .coll-left { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12.5px; font-weight: 650; color: #fff; }
+    .coll-chev { width: 16px; text-align: center; font-size: 10px; color: var(--text-muted); flex-shrink: 0; }
     .layer-row {
-      padding: 8px 10px; border-radius: 12px; display: flex; align-items: center; justify-content: space-between;
+      padding: 6px 8px; border-radius: 10px; display: flex; align-items: center; justify-content: space-between;
       gap: 8px; cursor: pointer; border: 1px solid transparent;
     }
+    .layer-row.dimmed { opacity: 0.45; }
     .layer-row:hover { background: rgba(255, 255, 255, 0.06); }
     .layer-row.selected { background: rgba(255, 255, 255, 0.14); border-color: var(--accent-border); }
+    .scene-select-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding-bottom: 8px; border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    }
     .layer-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
     .layer-badge {
       width: 24px; height: 24px; border-radius: 7px; flex-shrink: 0;
@@ -397,11 +410,15 @@
     <span>Live Viewport Preview · Drag left side to orbit</span>
   </div>
 
-  <!-- Floating Scene Objects Popover -->
+  <!-- Floating Scene & Collections Outliner Popover -->
   <div id="sceneCard" class="scene-card glass hidden">
     <div class="card-head">
-      <span class="card-title">Scene Objects</span>
+      <span class="card-title">Scene Outliner</span>
       <span id="sceneCount" class="card-sub">5 items</span>
+    </div>
+    <div id="sceneSelectorRow" class="scene-select-row hidden">
+      <span style="font-size:11.5px;color:var(--text-muted);font-weight:600;">Active Scene</span>
+      <select id="selActiveScene" class="glass-select" style="flex:1;"></select>
     </div>
     <div id="layerList" class="layer-list"></div>
     <div id="modNotice" class="mod-notice hidden"></div>

@@ -1105,54 +1105,123 @@
     };
   }
 
-  function buildCollectionInfo(reader) {
-    const objToCollName = new Map();
-    const objToCollPtr = new Map();
-    const hiddenCollPtrs = new Set();
+  function extractSceneHierarchies(reader) {
+    const scBlocks = reader.blocksByCode.get('SC') || [];
+    if (scBlocks.length === 0) return null;
 
-    // Walk ViewLayer LayerCollection tree for hidden/excluded collections (flag & 1 = EXCLUDE, flag & 16 = HIDE)
-    for (const sc of (reader.blocksByCode.get('SC') || [])) {
-      const vlPtr = reader.readPtr(sc.dataOffset, 'Scene', ['view_layers', 'first']);
-      if (vlPtr === 0n) continue;
-      const vl = reader.blocksByPtr.get(vlPtr);
-      if (!vl) continue;
-
-      const walkLC = (ptr, parentHidden, depth) => {
-        let cur = ptr;
-        let guard = 0;
-        while (cur !== 0n && guard++ < 500 && depth < 32) {
-          const b = reader.blocksByPtr.get(cur);
-          if (!b) break;
-          const cPtr = reader.readPtr(b.dataOffset, 'LayerCollection', ['collection']);
-          const flag = reader.readI16(b.dataOffset, 'LayerCollection', ['flag']) || 0;
-          const isHidden = parentHidden || ((flag & 1) !== 0) || ((flag & 16) !== 0);
-          if (isHidden && cPtr !== 0n) hiddenCollPtrs.add(cPtr);
-          walkLC(reader.readPtr(b.dataOffset, 'LayerCollection', ['layer_collections', 'first']), isHidden, depth + 1);
-          cur = reader.readPtr(b.dataOffset, 'LayerCollection', ['next']);
-        }
-      };
-      walkLC(reader.readPtr(vl.dataOffset, 'ViewLayer', ['layer_collections', 'first']), false, 0);
-    }
-
-    for (const grBlock of (reader.blocksByCode.get('GR') || [])) {
-      const collName = stripIDPrefix(reader.readCString(grBlock.dataOffset, 'Collection', ['id', 'name']) || 'Collection');
-      const collFlag = reader.readI16(grBlock.dataOffset, 'Collection', ['flag']) || 0;
-      if ((collFlag & 1) !== 0) hiddenCollPtrs.add(grBlock.oldPtr);
-
-      let itemPtr = reader.readPtr(grBlock.dataOffset, 'Collection', ['gobject', 'first']);
-      let guard = 0;
-      while (itemPtr !== 0n && guard++ < 2000) {
-        const itemBlock = reader.blocksByPtr.get(itemPtr);
-        if (!itemBlock) break;
-        const obPtr = reader.readPtr(itemBlock.dataOffset, 'CollectionObject', ['ob']);
-        if (obPtr !== 0n) {
-          objToCollName.set(obPtr, collName);
-          objToCollPtr.set(obPtr, grBlock.oldPtr);
-        }
-        itemPtr = reader.readPtr(itemBlock.dataOffset, 'CollectionObject', ['next']);
+    // Detect active Scene pointer from WindowManager -> windows -> scene (if saved)
+    let activeScenePtr = scBlocks[0].oldPtr;
+    for (const wm of (reader.blocksByCode.get('WM') || [])) {
+      const winPtr = reader.readPtr(wm.dataOffset, 'wmWindowManager', ['windows', 'first']);
+      if (winPtr !== 0n && reader.blocksByPtr.has(winPtr)) {
+        const scPtr = reader.readPtr(reader.blocksByPtr.get(winPtr).dataOffset, 'wmWindow', ['scene']);
+        if (scPtr !== 0n) { activeScenePtr = scPtr; break; }
       }
     }
-    return { objToCollName, objToCollPtr, hiddenCollPtrs };
+
+    const scenes = [];
+    let activeSceneIndex = 0;
+
+    for (let si = 0; si < scBlocks.length; si++) {
+      const sc = scBlocks[si];
+      if (sc.oldPtr === activeScenePtr) activeSceneIndex = si;
+      const scName = stripIDPrefix(reader.readCString(sc.dataOffset, 'Scene', ['id', 'name']) || `Scene_${si + 1}`);
+
+      const baseFlagByObjPtr = new Map();
+      const collections = [];
+      const linkedObjPtrs = new Set();
+      const objToCollId = new Map();
+      const objToCollName = new Map();
+
+      const vlPtr = reader.readPtr(sc.dataOffset, 'Scene', ['view_layers', 'first']);
+      const vl = (vlPtr !== 0n) ? reader.blocksByPtr.get(vlPtr) : null;
+
+      if (vl) {
+        // 1) Read ViewLayer.object_bases -> exact Blender Eye icon visibility (Base.flag & 256 = BASE_HIDDEN)
+        let bPtr = reader.readPtr(vl.dataOffset, 'ViewLayer', ['object_bases', 'first']);
+        let bGuard = 0;
+        while (bPtr !== 0n && bGuard++ < 10000) {
+          const b = reader.blocksByPtr.get(bPtr);
+          if (!b) break;
+          const obPtr = reader.readPtr(b.dataOffset, 'Base', ['object']);
+          const bFlag = reader.readI16(b.dataOffset, 'Base', ['flag']) ?? 0;
+          if (obPtr !== 0n) baseFlagByObjPtr.set(obPtr, bFlag);
+          bPtr = reader.readPtr(b.dataOffset, 'Base', ['next']);
+        }
+
+        // 2) Walk ViewLayer.layer_collections recursively (exact Outliner Collection tree + visibility!)
+        let collSeq = 0;
+        const walkLC = (lcPtr, parentId, depth) => {
+          let cur = lcPtr;
+          let guard = 0;
+          while (cur !== 0n && guard++ < 500 && depth < 24) {
+            const b = reader.blocksByPtr.get(cur);
+            if (!b) break;
+            const cPtr = reader.readPtr(b.dataOffset, 'LayerCollection', ['collection']);
+            const lcFlag = reader.readI16(b.dataOffset, 'LayerCollection', ['flag']) || 0;
+            const lcExcluded = (lcFlag & 1) !== 0; // LAYER_COLLECTION_EXCLUDE
+            const lcHidden = (lcFlag & 16) !== 0;  // LAYER_COLLECTION_HIDE (Eye icon)
+
+            const cBlock = (cPtr !== 0n) ? reader.blocksByPtr.get(cPtr) : null;
+            const collFlag = cBlock ? (reader.readI16(cBlock.dataOffset, 'Collection', ['flag']) || 0) : 0;
+            const collDisabled = (collFlag & 1) !== 0; // COLLECTION_HIDE_VIEWPORT (Monitor icon)
+            const rawCName = cBlock ? (reader.readCString(cBlock.dataOffset, 'Collection', ['id', 'name']) || '') : '';
+            const cName = rawCName ? stripIDPrefix(rawCName) : (depth === 0 ? 'Scene Collection' : `Collection_${collSeq}`);
+
+            const cid = `sc${si}_c${collSeq++}`;
+            const isVisible = !lcExcluded && !lcHidden && !collDisabled;
+            const memberPtrs = [];
+
+            if (cBlock) {
+              let itemPtr = reader.readPtr(cBlock.dataOffset, 'Collection', ['gobject', 'first']);
+              let oGuard = 0;
+              while (itemPtr !== 0n && oGuard++ < 4000) {
+                const ib = reader.blocksByPtr.get(itemPtr);
+                if (!ib) break;
+                const obPtr = reader.readPtr(ib.dataOffset, 'CollectionObject', ['ob']);
+                if (obPtr !== 0n) {
+                  memberPtrs.push(obPtr);
+                  linkedObjPtrs.add(obPtr);
+                  if (!objToCollId.has(obPtr)) {
+                    objToCollId.set(obPtr, cid);
+                    objToCollName.set(obPtr, cName);
+                  }
+                }
+                itemPtr = reader.readPtr(ib.dataOffset, 'CollectionObject', ['next']);
+              }
+            }
+
+            collections.push({
+              id: cid,
+              name: cName,
+              parentId,
+              depth,
+              isVisible,
+              isExcluded: lcExcluded,
+              isCollapsed: !isVisible && depth > 0,
+              memberPtrs
+            });
+
+            walkLC(reader.readPtr(b.dataOffset, 'LayerCollection', ['layer_collections', 'first']), cid, depth + 1);
+            cur = reader.readPtr(b.dataOffset, 'LayerCollection', ['next']);
+          }
+        };
+
+        walkLC(reader.readPtr(vl.dataOffset, 'ViewLayer', ['layer_collections', 'first']), null, 0);
+      }
+
+      scenes.push({
+        id: `scene_${si}`,
+        name: scName,
+        collections,
+        baseFlagByObjPtr,
+        linkedObjPtrs,
+        objToCollId,
+        objToCollName
+      });
+    }
+
+    return { scenes, activeSceneIndex };
   }
 
   function mat4MulCol(a, b) {
@@ -1334,36 +1403,21 @@
       });
     }
 
-    const { objToCollName, objToCollPtr, hiddenCollPtrs } = buildCollectionInfo(reader);
+    const hierarchy = extractSceneHierarchies(reader);
     const worldMatrices = resolveWorldMatrices(reader);
     const meshes = [];
     const meshIndexByPtr = new Map();
     const objects = [];
+    const objIdByPtr = new Map();
     const cameras = [];
-    const unappliedModifiers = [];
 
     let accTris = 0;
     let cappedByRAMTier = false;
-    const visMin = [Infinity, Infinity, Infinity];
-    const visMax = [-Infinity, -Infinity, -Infinity];
-    const allMin = [Infinity, Infinity, Infinity];
-    const allMax = [-Infinity, -Infinity, -Infinity];
     const respectVis = options.respectViewportVisibility !== false;
     const fastFan = !!options.fastFanTriangulation;
     const evaluateModifiers = options.evaluateModifiers !== false;
-    const evaluatedModifiers = [];
 
-    function expandBounds(lo, hi, mat, targetMin, targetMax) {
-      for (let cx = 0; cx < 2; cx++) for (let cy = 0; cy < 2; cy++) for (let cz = 0; cz < 2; cz++) {
-        const x = cx ? hi[0] : lo[0], y = cy ? hi[1] : lo[1], z = cz ? hi[2] : lo[2];
-        const wx = mat[0] * x + mat[4] * y + mat[8] * z + mat[12];
-        const wy = mat[1] * x + mat[5] * y + mat[9] * z + mat[13];
-        const wz = mat[2] * x + mat[6] * y + mat[10] * z + mat[14];
-        if (wx < targetMin[0]) targetMin[0] = wx; if (wx > targetMax[0]) targetMax[0] = wx;
-        if (wy < targetMin[1]) targetMin[1] = wy; if (wy > targetMax[1]) targetMax[1] = wy;
-        if (wz < targetMin[2]) targetMin[2] = wz; if (wz > targetMax[2]) targetMax[2] = wz;
-      }
-    }
+    const activeSceneDef = hierarchy ? hierarchy.scenes[hierarchy.activeSceneIndex] : null;
 
     for (const obBlock of (reader.blocksByCode.get('OB') || [])) {
       const objName = stripIDPrefix(reader.readCString(obBlock.dataOffset, 'Object', ['id', 'name']) || 'Object');
@@ -1372,10 +1426,8 @@
       const restrictFlag = reader.readU8(obBlock.dataOffset, 'Object', ['visibility_flag'])
         ?? reader.readU8(obBlock.dataOffset, 'Object', ['restrictflag'])
         ?? 0;
-      const collName = objToCollName.get(obBlock.oldPtr) || 'Scene Collection';
-      const collPtr = objToCollPtr.get(obBlock.oldPtr);
-      const isCollHidden = collPtr ? hiddenCollPtrs.has(collPtr) : false;
-      const isViewportVisible = ((restrictFlag & 1) === 0) && !isCollHidden;
+      const monitorVisible = (restrictFlag & 1) === 0;
+      const collName = activeSceneDef ? (activeSceneDef.objToCollName.get(obBlock.oldPtr) || 'Unlinked') : 'Scene Collection';
       const obmat = worldMatrices.get(obBlock.oldPtr)
         || new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
       const {
@@ -1385,11 +1437,6 @@
         arrayMods,
         modPlan
       } = extractModifiers(reader, obBlock, objName, evaluateModifiers);
-
-      if (isViewportVisible) {
-        unappliedModifiers.push(...mods);
-        evaluatedModifiers.push(...evalMods);
-      }
 
       let objMatIdx = 0;
       const matSlotPtr = reader.readPtr(obBlock.dataOffset, 'Object', ['mat']);
@@ -1401,6 +1448,7 @@
         if (matIndexByPtr.has(firstMat)) objMatIdx = matIndexByPtr.get(firstMat);
       }
 
+      const objId = `obj_${objects.length}`;
       if (obType === 1) { // Mesh
         let meshIdx = null;
         if (dataPtr !== 0n) {
@@ -1466,18 +1514,13 @@
           }
         }
 
-        const visibleNow = respectVis ? isViewportVisible : true;
-        if (meshIdx !== null) {
-          const m = meshes[meshIdx];
-          if (objMatIdx === 0) objMatIdx = m.defaultMaterialIndex;
-          for (const mat of instanceTransforms) {
-            expandBounds(m.boundsMin, m.boundsMax, mat, allMin, allMax);
-            if (visibleNow) expandBounds(m.boundsMin, m.boundsMax, mat, visMin, visMax);
-          }
+        if (meshIdx !== null && objMatIdx === 0) {
+          objMatIdx = meshes[meshIdx].defaultMaterialIndex;
         }
 
+        objIdByPtr.set(obBlock.oldPtr, objId);
         objects.push({
-          id: `obj_${objects.length}`,
+          id: objId,
           name: objName,
           collectionName: collName,
           kind: 'mesh',
@@ -1485,7 +1528,9 @@
           instanceTransforms,
           meshIndex: meshIdx,
           materialIndex: objMatIdx,
-          isVisible: visibleNow,
+          monitorVisible,
+          selfVisible: monitorVisible,
+          isVisible: monitorVisible,
           modifiers: mods,
           evaluatedModifiers: evalMods
         });
@@ -1498,8 +1543,9 @@
           position: [px, py, pz],
           target: [px + (fx / fl) * 4, py + (fy / fl) * 4, pz + (fz / fl) * 4]
         });
+        objIdByPtr.set(obBlock.oldPtr, objId);
         objects.push({
-          id: `obj_${objects.length}`,
+          id: objId,
           name: objName,
           collectionName: collName,
           kind: 'camera',
@@ -1507,12 +1553,16 @@
           instanceTransforms: [obmat],
           meshIndex: null,
           materialIndex: 0,
-          isVisible: isViewportVisible,
-          modifiers: []
+          monitorVisible,
+          selfVisible: monitorVisible,
+          isVisible: monitorVisible,
+          modifiers: [],
+          evaluatedModifiers: []
         });
       } else if (obType === 10) { // Light
+        objIdByPtr.set(obBlock.oldPtr, objId);
         objects.push({
-          id: `obj_${objects.length}`,
+          id: objId,
           name: objName,
           collectionName: collName,
           kind: 'light',
@@ -1520,16 +1570,81 @@
           instanceTransforms: [obmat],
           meshIndex: null,
           materialIndex: 0,
-          isVisible: isViewportVisible,
-          modifiers: []
+          monitorVisible,
+          selfVisible: monitorVisible,
+          isVisible: monitorVisible,
+          modifiers: [],
+          evaluatedModifiers: []
         });
       }
     }
 
-    const sceneMin = Number.isFinite(visMin[0]) ? visMin : (Number.isFinite(allMin[0]) ? allMin : [-1.5, -1.5, -1.5]);
-    const sceneMax = Number.isFinite(visMax[0]) ? visMax : (Number.isFinite(allMax[0]) ? allMax : [ 1.5,  1.5,  1.5]);
+    // Build clean Scenes + Collection Trees with per-Scene ViewLayer Eye visibility
+    let sceneDefs;
+    let activeSceneIndex = 0;
+    if (hierarchy && hierarchy.scenes.length > 0) {
+      activeSceneIndex = hierarchy.activeSceneIndex;
+      sceneDefs = hierarchy.scenes.map((sc) => {
+        const selfVisByObjId = {};
+        for (const obj of objects) selfVisByObjId[obj.id] = obj.monitorVisible;
 
-    return {
+        for (const [obPtr, bFlag] of sc.baseFlagByObjPtr.entries()) {
+          const oid = objIdByPtr.get(obPtr);
+          if (!oid) continue;
+          // BASE_HIDDEN = 256 (Outliner Eye icon); BASE_VISIBLE_DEPSGRAPH = 4
+          const eyeHidden = (bFlag & 256) !== 0;
+          const objRef = objects.find(o => o.id === oid);
+          const monOk = objRef ? objRef.monitorVisible : true;
+          selfVisByObjId[oid] = respectVis ? (monOk && !eyeHidden) : true;
+        }
+
+        const collections = sc.collections.map((c) => {
+          const memberIds = [];
+          for (const ptr of c.memberPtrs) {
+            const oid = objIdByPtr.get(ptr);
+            if (oid && !memberIds.includes(oid)) memberIds.push(oid);
+          }
+          return {
+            id: c.id,
+            name: c.name,
+            parentId: c.parentId,
+            depth: c.depth,
+            isVisible: respectVis ? c.isVisible : true,
+            isExcluded: c.isExcluded,
+            isCollapsed: c.isCollapsed,
+            objectIds: memberIds
+          };
+        });
+
+        return {
+          id: sc.id,
+          name: sc.name,
+          collections,
+          selfVisByObjId
+        };
+      });
+    } else {
+      // Minimal synthetic .blend without SC blocks (e.g. sample_test.blend)
+      const selfVisByObjId = {};
+      for (const o of objects) selfVisByObjId[o.id] = o.monitorVisible;
+      sceneDefs = [{
+        id: 'scene_0',
+        name: 'Scene',
+        collections: [{
+          id: 'sc0_c0',
+          name: 'Scene Collection',
+          parentId: null,
+          depth: 0,
+          isVisible: true,
+          isExcluded: false,
+          isCollapsed: false,
+          objectIds: objects.map(o => o.id)
+        }],
+        selfVisByObjId
+      }];
+    }
+
+    const parsed = {
       metadata: {
         fileName: fileName || 'scene.blend',
         fileSizeBytes,
@@ -1544,11 +1659,101 @@
       materials,
       objects,
       cameras,
-      unappliedModifiers,
-      evaluatedModifiers,
-      sceneBoundsMin: sceneMin,
-      sceneBoundsMax: sceneMax
+      scenes: sceneDefs,
+      activeSceneIndex,
+      unappliedModifiers: [],
+      evaluatedModifiers: [],
+      sceneBoundsMin: [-1.5, -1.5, -1.5],
+      sceneBoundsMax: [ 1.5,  1.5,  1.5]
     };
+
+    applyHierarchyVisibility(parsed);
+    return parsed;
+  }
+
+  /**
+   * Computes exact effective visibility (`obj.isVisible`) for every object from:
+   *  1) Active Scene membership (excludes unlinked orphan objects)
+   *  2) Ancestor Collection chain Eye/Monitor/Exclude visibility
+   *  3) Object's own Eye/Monitor state (`selfVisByObjId[obj.id]`)
+   * Also refreshes active scene bounds and modifier diagnostics!
+   */
+  function applyHierarchyVisibility(parsed) {
+    const sc = parsed.scenes && parsed.scenes[parsed.activeSceneIndex];
+    if (!sc) return;
+
+    const collById = new Map();
+    for (const c of sc.collections) collById.set(c.id, c);
+
+    const collEffectiveVis = new Map();
+    function isCollChainVisible(cid) {
+      if (collEffectiveVis.has(cid)) return collEffectiveVis.get(cid);
+      const c = collById.get(cid);
+      if (!c) return false;
+      const ok = c.isVisible && (c.parentId ? isCollChainVisible(c.parentId) : true);
+      collEffectiveVis.set(cid, ok);
+      return ok;
+    }
+
+    // Object can be linked into one or more collections: visible if ANY containing collection chain is visible AND object itself is visible
+    const objInVisibleCollection = new Set();
+    const objLinkedInScene = new Set();
+    const objPrimaryCollName = new Map();
+    for (const c of sc.collections) {
+      const cVis = isCollChainVisible(c.id);
+      for (const oid of c.objectIds) {
+        objLinkedInScene.add(oid);
+        if (!objPrimaryCollName.has(oid)) objPrimaryCollName.set(oid, c.name);
+        if (cVis) objInVisibleCollection.add(oid);
+      }
+    }
+
+    const visMin = [Infinity, Infinity, Infinity];
+    const visMax = [-Infinity, -Infinity, -Infinity];
+    const allMin = [Infinity, Infinity, Infinity];
+    const allMax = [-Infinity, -Infinity, -Infinity];
+    const unappliedModifiers = [];
+    const evaluatedModifiers = [];
+
+    function expand(lo, hi, mat, tMin, tMax) {
+      for (let cx = 0; cx < 2; cx++) for (let cy = 0; cy < 2; cy++) for (let cz = 0; cz < 2; cz++) {
+        const x = cx ? hi[0] : lo[0], y = cy ? hi[1] : lo[1], z = cz ? hi[2] : lo[2];
+        const wx = mat[0] * x + mat[4] * y + mat[8] * z + mat[12];
+        const wy = mat[1] * x + mat[5] * y + mat[9] * z + mat[13];
+        const wz = mat[2] * x + mat[6] * y + mat[10] * z + mat[14];
+        if (wx < tMin[0]) tMin[0] = wx; if (wx > tMax[0]) tMax[0] = wx;
+        if (wy < tMin[1]) tMin[1] = wy; if (wy > tMax[1]) tMax[1] = wy;
+        if (wz < tMin[2]) tMin[2] = wz; if (wz > tMax[2]) tMax[2] = wz;
+      }
+    }
+
+    for (const obj of parsed.objects) {
+      const linked = objLinkedInScene.has(obj.id);
+      const selfVis = sc.selfVisByObjId[obj.id] !== false;
+      obj.selfVisible = selfVis;
+      obj.inActiveScene = linked;
+      if (objPrimaryCollName.has(obj.id)) obj.collectionName = objPrimaryCollName.get(obj.id);
+      obj.isVisible = linked && objInVisibleCollection.has(obj.id) && selfVis;
+
+      if (obj.isVisible) {
+        if (obj.modifiers) unappliedModifiers.push(...obj.modifiers);
+        if (obj.evaluatedModifiers) evaluatedModifiers.push(...obj.evaluatedModifiers);
+      }
+
+      if (obj.meshIndex !== null && parsed.meshes[obj.meshIndex]) {
+        const m = parsed.meshes[obj.meshIndex];
+        const xforms = obj.instanceTransforms || [obj.transform];
+        for (const mat of xforms) {
+          if (linked) expand(m.boundsMin, m.boundsMax, mat, allMin, allMax);
+          if (obj.isVisible) expand(m.boundsMin, m.boundsMax, mat, visMin, visMax);
+        }
+      }
+    }
+
+    parsed.unappliedModifiers = unappliedModifiers;
+    parsed.evaluatedModifiers = evaluatedModifiers;
+    parsed.sceneBoundsMin = Number.isFinite(visMin[0]) ? visMin : (Number.isFinite(allMin[0]) ? allMin : [-1.5, -1.5, -1.5]);
+    parsed.sceneBoundsMax = Number.isFinite(visMax[0]) ? visMax : (Number.isFinite(allMax[0]) ? allMax : [ 1.5,  1.5,  1.5]);
   }
 
   // MARK: - Built-in Studio Demo Scene
@@ -1691,16 +1896,28 @@
         { name: 'Matte_Steel', baseColor: [0.42, 0.42, 0.44, 1], metallic: 0.70, roughness: 0.36, emissive: [0, 0, 0], packedTextureBytes: null }
       ],
       objects: [
-        { id: 'obj_0', name: 'Gyro_Knot_Core', collectionName: 'Hero_Asset', kind: 'mesh', transform: ident(), meshIndex: 0, materialIndex: 0, isVisible: true, modifiers: sampleMods },
-        { id: 'obj_1', name: 'Outer_Gimbal_Ring', collectionName: 'Hero_Asset', kind: 'mesh', transform: ident(), meshIndex: 1, materialIndex: 1, isVisible: true, modifiers: [] },
-        { id: 'obj_2', name: 'Blender_Core_Orb', collectionName: 'Hero_Asset', kind: 'mesh', transform: ident(), meshIndex: 2, materialIndex: 2, isVisible: true, modifiers: [] },
-        { id: 'obj_3', name: 'Pedestal_Ring', collectionName: 'Hero_Asset', kind: 'mesh', transform: ident(), meshIndex: 3, materialIndex: 3, isVisible: true, modifiers: [] },
-        { id: 'obj_4', name: 'Studio_Cam_01', collectionName: 'Studio_Rig', kind: 'camera', transform: ident(), meshIndex: null, materialIndex: 0, isVisible: true, modifiers: [] }
+        { id: 'obj_0', name: 'Gyro_Knot_Core', collectionName: 'Hero_Asset', kind: 'mesh', transform: ident(), instanceTransforms: [ident()], meshIndex: 0, materialIndex: 0, selfVisible: true, isVisible: true, inActiveScene: true, modifiers: sampleMods, evaluatedModifiers: [] },
+        { id: 'obj_1', name: 'Outer_Gimbal_Ring', collectionName: 'Hero_Asset', kind: 'mesh', transform: ident(), instanceTransforms: [ident()], meshIndex: 1, materialIndex: 1, selfVisible: true, isVisible: true, inActiveScene: true, modifiers: [], evaluatedModifiers: [] },
+        { id: 'obj_2', name: 'Blender_Core_Orb', collectionName: 'Hero_Asset', kind: 'mesh', transform: ident(), instanceTransforms: [ident()], meshIndex: 2, materialIndex: 2, selfVisible: true, isVisible: true, inActiveScene: true, modifiers: [], evaluatedModifiers: [] },
+        { id: 'obj_3', name: 'Pedestal_Ring', collectionName: 'Hero_Asset', kind: 'mesh', transform: ident(), instanceTransforms: [ident()], meshIndex: 3, materialIndex: 3, selfVisible: true, isVisible: true, inActiveScene: true, modifiers: [], evaluatedModifiers: [] },
+        { id: 'obj_4', name: 'Studio_Cam_01', collectionName: 'Studio_Rig', kind: 'camera', transform: ident(), instanceTransforms: [ident()], meshIndex: null, materialIndex: 0, selfVisible: true, isVisible: true, inActiveScene: true, modifiers: [], evaluatedModifiers: [] }
       ],
       cameras: [
         { name: 'Studio_Cam_01', position: [3.0, -3.4, 1.6], target: [0, 0, 0.05] }
       ],
+      scenes: [{
+        id: 'scene_0',
+        name: 'Studio Scene',
+        collections: [
+          { id: 'sc0_c0', name: 'Scene Collection', parentId: null, depth: 0, isVisible: true, isExcluded: false, isCollapsed: false, objectIds: [] },
+          { id: 'sc0_c1', name: 'Hero_Asset', parentId: 'sc0_c0', depth: 1, isVisible: true, isExcluded: false, isCollapsed: false, objectIds: ['obj_0', 'obj_1', 'obj_2', 'obj_3'] },
+          { id: 'sc0_c2', name: 'Studio_Rig', parentId: 'sc0_c0', depth: 1, isVisible: true, isExcluded: false, isCollapsed: false, objectIds: ['obj_4'] }
+        ],
+        selfVisByObjId: { obj_0: true, obj_1: true, obj_2: true, obj_3: true, obj_4: true }
+      }],
+      activeSceneIndex: 0,
       unappliedModifiers: sampleMods,
+      evaluatedModifiers: [],
       sceneBoundsMin: [-1.35, -1.35, -1.0],
       sceneBoundsMax: [1.35, 1.35, 1.0]
     };
@@ -1836,6 +2053,7 @@
     decompressBlendBytes,
     BlendFileReader,
     parseBlendBuffer,
+    applyHierarchyVisibility,
     makeBuiltInStudioScene,
     exportSceneToGLB
   };
