@@ -1,0 +1,655 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Blend View" />
+  <meta name="theme-color" content="#0E0E0F" />
+  <title>Blend View — Blender Viewer for iOS &amp; Web</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="apple-touch-icon" href="BlendView/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png" />
+  <link rel="icon" type="image/png" href="BlendView/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png" />
+  <style>
+    :root {
+      --accent: #EA7600;
+      --accent-soft: rgba(234, 118, 0, 0.20);
+      --accent-border: rgba(234, 118, 0, 0.58);
+      --bg-obsidian: #0E0E0F;
+      --glass-bg: rgba(34, 34, 36, 0.54);
+      --glass-elevated: rgba(28, 28, 30, 0.72);
+      --glass-border: rgba(255, 255, 255, 0.16);
+      --group-bg: rgba(255, 255, 255, 0.055);
+      --group-border: rgba(255, 255, 255, 0.10);
+      --text-primary: #FFFFFF;
+      --text-secondary: #D4D4D8;
+      --text-muted: #A1A1AA;
+      --safe-top: env(safe-area-inset-top, 0px);
+      --safe-bottom: env(safe-area-inset-bottom, 0px);
+      --safe-left: env(safe-area-inset-left, 0px);
+      --safe-right: env(safe-area-inset-right, 0px);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: var(--bg-obsidian);
+      color: var(--text-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", Inter, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+      touch-action: none;
+    }
+
+    #viewport {
+      position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+      cursor: grab;
+    }
+    #viewport:active { cursor: grabbing; }
+
+    /* Monotoned Frosted Glassmorphism */
+    .glass {
+      background: var(--glass-bg);
+      backdrop-filter: blur(28px) saturate(110%);
+      -webkit-backdrop-filter: blur(28px) saturate(110%);
+      border: 1px solid var(--glass-border);
+      box-shadow: 0 18px 46px rgba(0, 0, 0, 0.46), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+    }
+    .glass-elevated {
+      background: var(--glass-elevated);
+      backdrop-filter: blur(34px) saturate(112%);
+      -webkit-backdrop-filter: blur(34px) saturate(112%);
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+    }
+
+    button { font-family: inherit; border: none; background: none; color: inherit; cursor: pointer; }
+    .hidden { display: none !important; }
+
+    /* Top Bar */
+    .top-bar {
+      position: fixed;
+      top: calc(16px + var(--safe-top));
+      left: calc(18px + var(--safe-left));
+      right: calc(18px + var(--safe-right));
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      pointer-events: none; z-index: 20;
+    }
+    .top-bar > * { pointer-events: auto; }
+
+    .pill-file {
+      height: 52px; border-radius: 26px; padding: 0 18px 0 8px;
+      display: flex; align-items: center; gap: 12px; max-width: min(440px, 56vw);
+    }
+    .open-btn {
+      width: 36px; height: 36px; border-radius: 50%;
+      background: rgba(255, 255, 255, 0.11); border: 1px solid rgba(255, 255, 255, 0.16);
+      display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .open-btn:hover { background: var(--accent); border-color: var(--accent); }
+    .file-meta { min-width: 0; }
+    .file-name {
+      font-size: 14px; font-weight: 650; color: #fff;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .file-sub {
+      font-size: 11.5px; color: var(--text-muted); display: flex; align-items: center; gap: 6px;
+      font-variant-numeric: tabular-nums; white-space: nowrap;
+    }
+    .orange-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
+
+    .pill-actions {
+      height: 52px; border-radius: 26px; padding: 0 8px;
+      display: flex; align-items: center; gap: 6px;
+    }
+    .act-btn {
+      height: 38px; padding: 0 13px; border-radius: 19px;
+      display: flex; align-items: center; gap: 6px;
+      font-size: 13px; font-weight: 600; color: var(--text-secondary);
+      background: rgba(255, 255, 255, 0.06);
+      transition: background 0.16s, color 0.16s;
+    }
+    .act-btn:hover { background: rgba(255, 255, 255, 0.12); color: #fff; }
+    .act-btn.active { background: var(--accent); color: #fff; box-shadow: 0 4px 16px rgba(234, 118, 0, 0.42); }
+    .act-icon { width: 38px; padding: 0; justify-content: center; position: relative; }
+    .notif-dot {
+      position: absolute; top: 6px; right: 7px; width: 7px; height: 7px; border-radius: 50%;
+      background: var(--accent); border: 1.5px solid #161618;
+    }
+
+    /* Live Preview Pill (shown when Settings sheet is open) */
+    .live-pill {
+      position: fixed;
+      top: calc(16px + var(--safe-top));
+      left: calc(18px + var(--safe-left));
+      padding: 10px 16px; border-radius: 22px;
+      font-size: 12.5px; font-weight: 600; color: var(--text-primary);
+      display: flex; align-items: center; gap: 8px; z-index: 25;
+    }
+    .pulse-dot {
+      width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
+      box-shadow: 0 0 10px var(--accent);
+    }
+
+    /* Scene Popover Card */
+    .scene-card {
+      position: fixed;
+      top: calc(80px + var(--safe-top));
+      right: calc(18px + var(--safe-right));
+      width: min(312px, calc(100vw - 36px));
+      border-radius: 22px; padding: 16px;
+      display: flex; flex-direction: column; gap: 11px; z-index: 22;
+    }
+    .card-head {
+      display: flex; justify-content: space-between; align-items: center;
+      padding-bottom: 8px; border-bottom: 1px solid rgba(255, 255, 255, 0.11);
+    }
+    .card-title { font-size: 14px; font-weight: 700; }
+    .card-sub { font-size: 11.5px; color: var(--text-muted); }
+    .layer-list {
+      max-height: 255px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px;
+      padding-right: 2px;
+    }
+    .layer-row {
+      padding: 8px 10px; border-radius: 12px; display: flex; align-items: center; justify-content: space-between;
+      gap: 8px; cursor: pointer; border: 1px solid transparent;
+    }
+    .layer-row:hover { background: rgba(255, 255, 255, 0.06); }
+    .layer-row.selected { background: rgba(255, 255, 255, 0.14); border-color: var(--accent-border); }
+    .layer-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
+    .layer-badge {
+      width: 24px; height: 24px; border-radius: 7px; flex-shrink: 0;
+      background: rgba(255, 255, 255, 0.08); display: flex; align-items: center; justify-content: center;
+      font-size: 11px; color: var(--text-secondary);
+    }
+    .layer-row.selected .layer-badge { background: var(--accent-soft); color: var(--accent); }
+    .layer-name { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .layer-coll { font-size: 10.5px; color: var(--text-muted); }
+    .eye-btn { padding: 4px 6px; color: var(--text-secondary); opacity: 0.85; font-size: 13px; }
+    .eye-btn.off { opacity: 0.35; }
+
+    .mod-notice {
+      background: rgba(234, 118, 0, 0.13); border: 1px solid rgba(234, 118, 0, 0.42);
+      border-radius: 12px; padding: 9px 11px; font-size: 11.5px; color: var(--text-secondary); line-height: 1.42;
+    }
+    .mod-notice b { color: #fff; }
+    .card-ram {
+      display: flex; justify-content: space-between; align-items: center;
+      padding-top: 9px; border-top: 1px solid rgba(255, 255, 255, 0.11); font-size: 11.5px; color: var(--text-muted);
+    }
+    .ram-pill {
+      background: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.18);
+      color: #fff; font-weight: 600; padding: 3px 9px; border-radius: 10px; font-size: 11px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Live-Preview Settings Popover Sheet */
+    .settings-sheet {
+      position: fixed;
+      top: calc(16px + var(--safe-top));
+      right: calc(18px + var(--safe-right));
+      bottom: calc(18px + var(--safe-bottom));
+      width: min(490px, calc(100vw - 36px));
+      border-radius: 26px; padding: 20px;
+      display: flex; flex-direction: column; gap: 14px; z-index: 30;
+    }
+    .sheet-head { display: flex; align-items: center; justify-content: space-between; }
+    .sheet-title { font-size: 19px; font-weight: 700; }
+    .done-btn {
+      padding: 7px 18px; border-radius: 18px; background: var(--accent); color: #fff;
+      font-size: 13px; font-weight: 700;
+    }
+    .pill-tabs {
+      display: flex; background: rgba(0, 0, 0, 0.36); border-radius: 14px; padding: 4px; gap: 4px;
+    }
+    .ptab {
+      flex: 1; text-align: center; padding: 8px 4px; border-radius: 10px;
+      font-size: 12.5px; font-weight: 600; color: var(--text-muted);
+    }
+    .ptab.active { background: rgba(255, 255, 255, 0.16); color: #fff; }
+    .sheet-scroll { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; padding-right: 2px; }
+
+    .group {
+      background: var(--group-bg); border: 1px solid var(--group-border);
+      border-radius: 18px; padding: 14px; display: flex; flex-direction: column; gap: 11px;
+    }
+    .g-title { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.7px; color: var(--text-muted); }
+    .tier-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .tier-card {
+      text-align: left; border-radius: 14px; padding: 11px 12px;
+      background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.10);
+      display: flex; flex-direction: column; gap: 5px;
+    }
+    .tier-card.active { background: rgba(255, 255, 255, 0.12); border: 1.5px solid var(--accent); }
+    .tier-top { display: flex; justify-content: space-between; align-items: center; gap: 4px; }
+    .tier-name { font-size: 13px; font-weight: 700; color: #fff; }
+    .tier-tag {
+      font-size: 9.5px; font-weight: 700; padding: 2px 7px; border-radius: 8px;
+      background: rgba(255, 255, 255, 0.12); color: var(--text-muted);
+    }
+    .tier-card.active .tier-tag { background: var(--accent); color: #fff; }
+    .tier-specs { font-size: 11px; color: var(--text-secondary); line-height: 1.45; }
+
+    .g-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.08); font-size: 13px;
+    }
+    .g-row.first { padding-top: 0; border-top: none; }
+    .g-sub { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+
+    /* Custom Toggle Switch (Blender Orange when ON) */
+    .switch {
+      position: relative; width: 46px; height: 26px; flex-shrink: 0;
+    }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .switch-track {
+      position: absolute; inset: 0; border-radius: 13px;
+      background: rgba(255, 255, 255, 0.16); transition: background 0.18s; cursor: pointer;
+    }
+    .switch-track::before {
+      content: ""; position: absolute; left: 3px; top: 3px; width: 20px; height: 20px;
+      border-radius: 50%; background: #D4D4D8; transition: transform 0.18s, background 0.18s;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+    }
+    .switch input:checked + .switch-track { background: var(--accent); }
+    .switch input:checked + .switch-track::before { transform: translateX(20px); background: #fff; }
+
+    select.glass-select {
+      background: rgba(0, 0, 0, 0.35); border: 1px solid rgba(255, 255, 255, 0.16);
+      color: #fff; border-radius: 10px; padding: 6px 10px; font-size: 12.5px; font-weight: 600;
+    }
+    input[type="range"] { accent-color: var(--accent); width: 150px; }
+
+    .mem-bar { height: 8px; border-radius: 4px; background: rgba(0, 0, 0, 0.45); overflow: hidden; margin-top: 5px; }
+    .mem-fill { height: 100%; width: 16%; border-radius: 4px; background: linear-gradient(90deg, #A1A1AA, var(--accent)); transition: width 0.3s; }
+
+    /* Monochrome MatCap Orbs */
+    .matcap-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+    .mc-btn { display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 11px; color: var(--text-muted); }
+    .mc-btn.active { color: #fff; font-weight: 700; }
+    .mc-orb {
+      width: 50px; height: 50px; border-radius: 50%; border: 2px solid rgba(255, 255, 255, 0.18);
+      box-shadow: 0 6px 14px rgba(0, 0, 0, 0.45);
+    }
+    .mc-btn.active .mc-orb { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(234, 118, 0, 0.28); }
+    .mc-clay { background: radial-gradient(circle at 32% 28%, #E4E4E7, #71717A 60%, #27272A); }
+    .mc-silver { background: radial-gradient(circle at 30% 24%, #FFFFFF, #A1A1AA 48%, #18181B); }
+    .mc-obsidian { background: radial-gradient(circle at 30% 25%, #D4D4D8, #3F3F46 42%, #09090B); }
+    .mc-zebra { background: repeating-linear-gradient(135deg, #F4F4F5 0 6px, #27272A 6px 12px); }
+
+    .action-btn {
+      padding: 8px 14px; border-radius: 12px; font-size: 12.5px; font-weight: 600;
+      background: rgba(255, 255, 255, 0.10); border: 1px solid rgba(255, 255, 255, 0.15); color: #fff;
+    }
+    .action-btn:hover { background: var(--accent); border-color: var(--accent); }
+
+    /* Bottom Controls: Axis Orb + Shading Dock */
+    .axis-orb {
+      position: fixed;
+      bottom: calc(20px + var(--safe-bottom));
+      left: calc(20px + var(--safe-left));
+      width: 82px; height: 82px; border-radius: 50%;
+      display: flex; align-items: center; justify-content: center; z-index: 20;
+    }
+    .axis-orb svg { width: 72px; height: 72px; overflow: visible; }
+    .axis-node { cursor: pointer; }
+
+    .bottom-dock {
+      position: fixed;
+      bottom: calc(20px + var(--safe-bottom));
+      left: 50%; transform: translateX(-50%);
+      height: 56px; border-radius: 28px; padding: 6px 10px;
+      display: flex; align-items: center; gap: 8px; z-index: 20;
+      max-width: calc(100vw - 24px);
+    }
+    .dock-seg {
+      display: flex; background: rgba(0, 0, 0, 0.36); border-radius: 22px; padding: 3px; gap: 3px;
+    }
+    .dock-opt {
+      padding: 8px 15px; border-radius: 19px; font-size: 13px; font-weight: 600; color: var(--text-muted);
+      transition: background 0.16s, color 0.16s;
+    }
+    .dock-opt.active { background: var(--accent); color: #fff; box-shadow: 0 4px 14px rgba(234, 118, 0, 0.42); }
+    .dock-div { width: 1px; height: 24px; background: rgba(255, 255, 255, 0.14); }
+    .dock-chip {
+      padding: 8px 12px; border-radius: 18px; font-size: 12.5px; font-weight: 500; color: var(--text-primary);
+      background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.10); white-space: nowrap;
+    }
+    .dock-chip.active { background: var(--accent-soft); border-color: var(--accent-border); }
+
+    /* Toast, Loader & Dropzone */
+    .loader-pill {
+      position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      padding: 14px 22px; border-radius: 22px; display: flex; align-items: center; gap: 12px;
+      font-size: 14px; font-weight: 600; z-index: 50;
+    }
+    .spinner {
+      width: 18px; height: 18px; border-radius: 50%;
+      border: 2.5px solid rgba(255, 255, 255, 0.2); border-top-color: var(--accent);
+      animation: spin 0.7s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .toast {
+      position: fixed; top: calc(78px + var(--safe-top)); left: 50%; transform: translateX(-50%);
+      padding: 10px 16px; border-radius: 18px; font-size: 12.5px; font-weight: 500;
+      display: flex; align-items: center; gap: 10px; z-index: 45; max-width: min(560px, 90vw);
+    }
+
+    .drop-overlay {
+      position: fixed; inset: 16px; border-radius: 28px; z-index: 60;
+      border: 2px dashed var(--accent); background: rgba(14, 14, 15, 0.78);
+      backdrop-filter: blur(16px); display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 10px; pointer-events: none;
+    }
+    .zen-exit {
+      position: fixed; bottom: calc(18px + var(--safe-bottom)); left: 50%; transform: translateX(-50%);
+      padding: 8px 16px; border-radius: 18px; font-size: 12px; font-weight: 600; color: var(--text-secondary); z-index: 25;
+    }
+
+    @media (max-width: 720px) {
+      .axis-orb { bottom: calc(86px + var(--safe-bottom)); left: 14px; width: 68px; height: 68px; }
+      .dock-chip.hide-sm { display: none; }
+      .tier-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="viewport"></canvas>
+  <input id="fileInput" type="file" accept=".blend,.blend1,*/*" class="hidden" />
+
+  <!-- Top Bar -->
+  <div id="topBar" class="top-bar">
+    <div class="pill-file glass">
+      <button id="btnOpen" class="open-btn" title="Open .blend file (local — never uploaded)">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+      </button>
+      <div class="file-meta">
+        <div id="fileName" class="file-name">studio_gyro_demo.blend</div>
+        <div class="file-sub">
+          <span class="orange-dot"></span>
+          <span id="fileMeta">Blender 4.3 · 16.5K Tris · 60 fps</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="pill-actions glass">
+      <button id="btnCam" class="act-btn" title="Cycle Blender Cameras">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="6" width="14" height="12" rx="2"/><path d="M17 10l4-2v8l-4-2z"/></svg>
+        <span id="camLabel">Cam</span>
+      </button>
+      <button id="btnScene" class="act-btn">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+        <span>Scene</span>
+      </button>
+      <button id="btnSettings" class="act-btn act-icon" title="Viewer Settings & RAM Tiers">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span id="warnDot" class="notif-dot"></span>
+      </button>
+    </div>
+  </div>
+
+  <!-- Live Preview Indicator when Settings Open -->
+  <div id="livePill" class="live-pill glass hidden">
+    <span class="pulse-dot"></span>
+    <span>Live Viewport Preview · Drag left side to orbit</span>
+  </div>
+
+  <!-- Floating Scene Objects Popover -->
+  <div id="sceneCard" class="scene-card glass hidden">
+    <div class="card-head">
+      <span class="card-title">Scene Objects</span>
+      <span id="sceneCount" class="card-sub">5 items</span>
+    </div>
+    <div id="layerList" class="layer-list"></div>
+    <div id="modNotice" class="mod-notice hidden"></div>
+    <div class="card-ram">
+      <span id="ramTierLabel">RAM Guard (4 GB Tier)</span>
+      <span id="ramFootprintPill" class="ram-pill">12 MB / 1.8 GB</span>
+    </div>
+  </div>
+
+  <!-- Live-Preview Right-Side Settings Popover -->
+  <div id="settingsSheet" class="settings-sheet glass-elevated hidden">
+    <div class="sheet-head">
+      <span class="sheet-title">Viewer Settings</span>
+      <button id="btnDoneSettings" class="done-btn">Done</button>
+    </div>
+
+    <div class="pill-tabs">
+      <button class="ptab active" data-tab="memory">Memory &amp; RAM</button>
+      <button class="ptab" data-tab="render">Render</button>
+      <button class="ptab" data-tab="controls">Controls</button>
+      <button class="ptab" data-tab="file">File</button>
+    </div>
+
+    <div class="sheet-scroll">
+      <!-- TAB 1: MEMORY & RAM (4 GB vs > 4 GB) -->
+      <div id="tab-memory" class="tab-panel">
+        <div class="group">
+          <div class="g-title">RAM-Based Limitation Profile</div>
+          <div class="tier-grid">
+            <button id="tier4GB" class="tier-card">
+              <div class="tier-top">
+                <span class="tier-name">4 GB RAM Tier</span>
+                <span class="tier-tag">4 GB</span>
+              </div>
+              <div class="tier-specs">
+                · Safe Cap: <b>1.8 GB</b> (A15 safe)<br/>
+                · Geometry: <b>≤ 1.5M tris</b> · DPR ≤1.5×<br/>
+                · Textures: <b>Off &gt;250MB or ≤1024px</b><br/>
+                · Shading: <b>Solid / MatCap default</b>
+              </div>
+            </button>
+            <button id="tierOver4GB" class="tier-card">
+              <div class="tier-top">
+                <span class="tier-name">&gt; 4 GB RAM Tier</span>
+                <span class="tier-tag">6–16 GB</span>
+              </div>
+              <div class="tier-specs">
+                · Safe Cap: <b>4.8+ GB</b> dynamic<br/>
+                · Geometry: <b>Up to 10M tris</b><br/>
+                · Textures: <b>2048–4096px PBR</b><br/>
+                · Retina <b>2× DPR</b> · MSAA On
+              </div>
+            </button>
+          </div>
+
+          <div class="g-row">
+            <div style="width:100%;">
+              <div style="display:flex;justify-content:space-between;font-size:12px;">
+                <span style="color:var(--text-secondary);">Estimated GPU Mesh + Texture Memory</span>
+                <span id="memBarLabel" style="font-weight:700;font-variant-numeric:tabular-nums;">12 MB / 1,800 MB</span>
+              </div>
+              <div class="mem-bar"><div id="memBarFill" class="mem-fill"></div></div>
+            </div>
+          </div>
+
+          <div class="g-row">
+            <div>
+              <div>Strict Geometry-Only Mode (4 GB Safety)</div>
+              <div class="g-sub">Skip packed image decoding on files &gt; 250 MB</div>
+            </div>
+            <label class="switch"><input id="chkStrictGeo" type="checkbox" checked /><span class="switch-track"></span></label>
+          </div>
+
+          <div class="g-row">
+            <div>
+              <div>Max Packed Texture Resolution</div>
+              <div class="g-sub">Downscales embedded 4K/8K maps during upload</div>
+            </div>
+            <select id="selMaxTex" class="glass-select">
+              <option value="0">Off (Geometry Only)</option>
+              <option value="512">512 px</option>
+              <option value="1024" selected>1024 px</option>
+              <option value="2048">2048 px</option>
+              <option value="4096">4096 px</option>
+            </select>
+          </div>
+
+          <div class="g-row">
+            <div>
+              <div>Evict GPU Textures</div>
+              <div class="g-sub">Free VRAM immediately &amp; switch to Solid MatCap</div>
+            </div>
+            <button id="btnEvictTex" class="action-btn">Evict Now</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 2: RENDER & SHADING -->
+      <div id="tab-render" class="tab-panel hidden">
+        <div class="group">
+          <div class="g-title">Monochrome Studio MatCap</div>
+          <div class="matcap-row">
+            <button class="mc-btn" data-mc="0"><div class="mc-orb mc-clay"></div><span>Matte Clay</span></button>
+            <button class="mc-btn active" data-mc="1"><div class="mc-orb mc-silver"></div><span>Studio Silver</span></button>
+            <button class="mc-btn" data-mc="2"><div class="mc-orb mc-obsidian"></div><span>Obsidian</span></button>
+            <button class="mc-btn" data-mc="3"><div class="mc-orb mc-zebra"></div><span>Zebra Check</span></button>
+          </div>
+
+          <div class="g-row">
+            <div>
+              <div>Studio Lighting Intensity</div>
+              <div class="g-sub" id="envLabel">100%</div>
+            </div>
+            <input id="rngEnv" type="range" min="0.3" max="1.8" step="0.05" value="1.0" />
+          </div>
+
+          <div class="g-row">
+            <div>
+              <div>Wireframe Overlay</div>
+              <div class="g-sub">Inspect mesh topology over Solid or Material</div>
+            </div>
+            <label class="switch"><input id="chkWireOverlay" type="checkbox" /><span class="switch-track"></span></label>
+          </div>
+
+          <div class="g-row">
+            <div>
+              <div>Backface Culling</div>
+              <div class="g-sub">Hide inward faces to detect flipped normals</div>
+            </div>
+            <label class="switch"><input id="chkCull" type="checkbox" /><span class="switch-track"></span></label>
+          </div>
+
+          <div class="g-row">
+            <div>Floor Grid &amp; World Axes</div>
+            <label class="switch"><input id="chkGrid" type="checkbox" checked /><span class="switch-track"></span></label>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: CONTROLS -->
+      <div id="tab-controls" class="tab-panel hidden">
+        <div class="group">
+          <div class="g-title">Touch, Apple Pencil &amp; Mouse</div>
+          <div class="g-row first">
+            <div>Orbit Style</div>
+            <select id="selOrbit" class="glass-select">
+              <option value="turntable">Turntable (Z-Up)</option>
+              <option value="trackball">Trackball (Free)</option>
+            </select>
+          </div>
+          <div class="g-row">
+            <div>
+              <div>Orbit Sensitivity</div>
+              <div class="g-sub" id="sensLabel">1.0×</div>
+            </div>
+            <input id="rngSens" type="range" min="0.5" max="2.2" step="0.1" value="1.0" />
+          </div>
+          <div class="g-row">
+            <div>Invert Zoom</div>
+            <label class="switch"><input id="chkInvertZoom" type="checkbox" /><span class="switch-track"></span></label>
+          </div>
+          <div class="g-row">
+            <div class="g-sub" style="line-height:1.5;">
+              <b>iPad Touch:</b> 1-finger orbit · 2-finger pan &amp; pinch zoom · Double-tap frame scene · 3-finger tap Zen Mode.<br/>
+              <b>Desktop:</b> Left-drag orbit · Right/Middle-drag pan · Scroll zoom · Drop any <code>.blend</code> file onto window.
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 4: FILE & EXPORT -->
+      <div id="tab-file" class="tab-panel hidden">
+        <div class="group">
+          <div class="g-title">Scene Diagnostics (100% Local Processing)</div>
+          <div id="diagRows" style="display:flex;flex-direction:column;gap:7px;font-size:12.5px;"></div>
+          <div id="diagMods" class="mod-notice hidden" style="margin-top:4px;"></div>
+        </div>
+        <div class="group">
+          <div class="g-title">Actions &amp; Export</div>
+          <div class="g-row first">
+            <div>
+              <div>Open Another .blend File</div>
+              <div class="g-sub">Processed locally on device — never uploaded</div>
+            </div>
+            <button id="btnOpenInFileTab" class="action-btn">Browse…</button>
+          </div>
+          <div class="g-row">
+            <div>
+              <div>Save Viewport Snapshot</div>
+              <div class="g-sub">Download high-res PNG screenshot</div>
+            </div>
+            <button id="btnExportPNG" class="action-btn">Save PNG</button>
+          </div>
+          <div class="g-row">
+            <div>
+              <div>Export Static Scene as .glb</div>
+              <div class="g-sub">Standard glTF 2.0 binary (AR / Nomad / Procreate)</div>
+            </div>
+            <button id="btnExportGLB" class="action-btn">Export .glb</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bottom-Left Interactive 3D Axis Orb -->
+  <div id="axisOrb" class="axis-orb glass" title="Tap X, Y, or Z to snap camera view">
+    <svg id="axisSvg" viewBox="-40 -40 80 80"></svg>
+  </div>
+
+  <!-- Bottom-Center Floating Glass Shading Dock -->
+  <div id="bottomDock" class="bottom-dock glass">
+    <div class="dock-seg">
+      <button class="dock-opt" data-shade="wire">Wire</button>
+      <button class="dock-opt" data-shade="solid">Solid</button>
+      <button class="dock-opt active" data-shade="material">Material</button>
+    </div>
+    <div class="dock-div"></div>
+    <button id="btnCycleMatCap" class="dock-chip hide-sm">Studio Silver</button>
+    <button id="btnToggleGrid" class="dock-chip active">Grid</button>
+    <button id="btnResetView" class="dock-chip">Reset</button>
+  </div>
+
+  <!-- Zen Mode Exit Pill -->
+  <button id="btnExitZen" class="zen-exit glass hidden">3-Finger Tap or Tap Here to Exit Zen Mode</button>
+
+  <!-- Loading Pill -->
+  <div id="loaderPill" class="loader-pill glass-elevated hidden">
+    <div class="spinner"></div>
+    <span id="loaderText">Parsing .blend SDNA…</span>
+  </div>
+
+  <!-- Toast Banner -->
+  <div id="toast" class="toast glass-elevated hidden">
+    <span style="color:var(--accent);font-size:15px;">&#9888;</span>
+    <span id="toastText"></span>
+    <button id="toastClose" style="color:var(--text-muted);padding:2px 6px;font-weight:700;">&#10005;</button>
+  </div>
+
+  <!-- Drag & Drop Overlay -->
+  <div id="dropOverlay" class="drop-overlay hidden">
+    <div style="font-size:22px;font-weight:700;color:#fff;">Drop .blend File to Open Locally</div>
+    <div style="font-size:13px;color:var(--text-muted);">Supports Blender 2.80 – 5.0 (raw, zstd, gzip) · Zero server upload</div>
+  </div>
+
+  <script src="web/fzstd.min.js"></script>
+  <script src="web/blend-parser.js"></script>
+  <script src="web/webgl-renderer.js"></script>
+  <script src="web/app.js"></script>
+</body>
+</html>
