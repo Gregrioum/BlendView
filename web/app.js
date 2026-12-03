@@ -18,6 +18,7 @@
     wireframeOverlay: false,
     backfaceCulling: false,
     showGridAndAxes: true,
+    evaluateModifiers: true,
     orbitStyle: 'turntable',
     orbitSensitivity: 1.0,
     invertZoom: false
@@ -135,10 +136,20 @@
       listEl.appendChild(row);
     }
 
-    // Unapplied modifiers notice
-    if (currentScene.unappliedModifiers.length > 0) {
-      const preview = currentScene.unappliedModifiers.slice(0, 3).map(m => m.modifierType).join(', ');
-      $('modNotice').innerHTML = `<b>Base Mesh Mode:</b> ${currentScene.unappliedModifiers.length} unapplied modifier(s) (${preview}) detected in file.`;
+    // Modifiers summary in Scene Card (Live Evaluated vs Blender-only GeoNodes)
+    const evalList = currentScene.evaluatedModifiers || [];
+    const unsupList = currentScene.unappliedModifiers || [];
+    if (evalList.length > 0 || unsupList.length > 0) {
+      const parts = [];
+      if (evalList.length > 0) {
+        const types = [...new Set(evalList.map(m => m.modifierType.replace(/ L\d+| ×\d+/, '')))].slice(0, 4).join(', ');
+        parts.push(`<b>Live Modifiers (${evalList.length}):</b> ${types}`);
+      }
+      if (unsupList.length > 0) {
+        const types = [...new Set(unsupList.map(m => m.modifierType))].slice(0, 3).join(', ');
+        parts.push(`<b>Skipped (${unsupList.length}):</b> ${types}`);
+      }
+      $('modNotice').innerHTML = parts.join('<br/>');
       $('modNotice').classList.remove('hidden');
     } else {
       $('modNotice').classList.add('hidden');
@@ -266,7 +277,8 @@
     try {
       const parsed = await parseBlendBuffer(new Uint8Array(arrayBuffer), fileName, {
         ramTier: settings.ramTier,
-        strictGeometryOnlyOnLargeFiles: settings.strictGeometryOnlyOnLargeFiles
+        strictGeometryOnlyOnLargeFiles: settings.strictGeometryOnlyOnLargeFiles,
+        evaluateModifiers: settings.evaluateModifiers
       });
       currentScene = parsed;
       renderer.selectedObjectId = null;
@@ -480,6 +492,10 @@
   $('chkWireOverlay').addEventListener('change', (e) => { settings.wireframeOverlay = e.target.checked; });
   $('chkCull').addEventListener('change', (e) => { settings.backfaceCulling = e.target.checked; });
   $('chkGrid').addEventListener('change', (e) => { settings.showGridAndAxes = e.target.checked; syncSettingsUI(); });
+  $('chkEvalMods').addEventListener('change', (e) => {
+    settings.evaluateModifiers = e.target.checked;
+    if (lastRawFileBuffer) loadBlendBytes(lastRawFileBuffer, lastRawFileName);
+  });
   $('selOrbit').addEventListener('change', (e) => { settings.orbitStyle = e.target.value; });
   $('rngSens').addEventListener('input', (e) => { settings.orbitSensitivity = Number(e.target.value); syncSettingsUI(); });
   $('chkInvertZoom').addEventListener('change', (e) => { settings.invertZoom = e.target.checked; });

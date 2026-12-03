@@ -500,7 +500,282 @@
     for (let k = 1; k < poly.length - 1; k++) outIndices.push(poly[0], poly[k], poly[k + 1]);
   }
 
-  function extractMesh(reader, meBlock, matIndexByPtr, fastFan, maxTriangles) {
+  // MARK: - Live Client-Side Modifiers (Catmull-Clark Subsurf, Solidify, Smooth by Angle)
+
+  function catmullClarkSubdivideOnce(positions, uvs, polygons, simpleMode) {
+    const vCount = positions.length / 3;
+    const fCount = polygons.length;
+    if (fCount === 0) return { positions, uvs, polygons };
+
+    // 1) Face points (centroid of each polygon)
+    const facePos = new Float32Array(fCount * 3);
+    const faceUv = new Float32Array(fCount * 2);
+    for (let f = 0; f < fCount; f++) {
+      const poly = polygons[f];
+      const n = poly.length;
+      let sx = 0, sy = 0, sz = 0, su = 0, sv = 0;
+      for (let i = 0; i < n; i++) {
+        const vi = poly[i];
+        sx += positions[vi * 3]; sy += positions[vi * 3 + 1]; sz += positions[vi * 3 + 2];
+        su += uvs[vi * 2]; sv += uvs[vi * 2 + 1];
+      }
+      facePos[f * 3] = sx / n; facePos[f * 3 + 1] = sy / n; facePos[f * 3 + 2] = sz / n;
+      faceUv[f * 2] = su / n; faceUv[f * 2 + 1] = sv / n;
+    }
+
+    // 2) Edge map: key -> { a, b, faces: [], idx }
+    const edgeMap = new Map();
+    const edges = [];
+    const vertFaces = Array.from({ length: vCount }, () => []);
+    const vertEdges = Array.from({ length: vCount }, () => []);
+
+    for (let f = 0; f < fCount; f++) {
+      const poly = polygons[f];
+      const n = poly.length;
+      for (let i = 0; i < n; i++) {
+        const a = poly[i];
+        const b = poly[(i + 1) % n];
+        vertFaces[a].push(f);
+        const lo = a < b ? a : b;
+        const hi = a < b ? b : a;
+        const key = lo * 4294967296 + hi;
+        let e = edgeMap.get(key);
+        if (!e) {
+          e = { a: lo, b: hi, faces: [f], idx: edges.length };
+          edgeMap.set(key, e);
+          edges.push(e);
+          vertEdges[lo].push(e);
+          vertEdges[hi].push(e);
+        } else {
+          e.faces.push(f);
+        }
+      }
+    }
+
+    const eCount = edges.length;
+    const totalVerts = vCount + fCount + eCount;
+    const newPos = new Float32Array(totalVerts * 3);
+    const newUv = new Float32Array(totalVerts * 2);
+
+    // Copy face points at [vCount .. vCount + fCount)
+    newPos.set(facePos, vCount * 3);
+    newUv.set(faceUv, vCount * 2);
+
+    // 3) Compute edge points at [vCount + fCount .. totalVerts)
+    const edgeStart = vCount + fCount;
+    for (let ei = 0; ei < eCount; ei++) {
+      const e = edges[ei];
+      const ax = positions[e.a * 3], ay = positions[e.a * 3 + 1], az = positions[e.a * 3 + 2];
+      const bx = positions[e.b * 3], by = positions[e.b * 3 + 1], bz = positions[e.b * 3 + 2];
+      const dst = (edgeStart + ei) * 3;
+      const dstUv = (edgeStart + ei) * 2;
+
+      newUv[dstUv] = (uvs[e.a * 2] + uvs[e.b * 2]) * 0.5;
+      newUv[dstUv + 1] = (uvs[e.a * 2 + 1] + uvs[e.b * 2 + 1]) * 0.5;
+
+      if (simpleMode || e.faces.length !== 2) {
+        // Simple subdiv or boundary/non-manifold edge -> midpoint (preserves X=0 mirror boundary!)
+        newPos[dst]     = (ax + bx) * 0.5;
+        newPos[dst + 1] = (ay + by) * 0.5;
+        newPos[dst + 2] = (az + bz) * 0.5;
+      } else {
+        const f0 = e.faces[0] * 3, f1 = e.faces[1] * 3;
+        newPos[dst]     = (ax + bx + facePos[f0]     + facePos[f1])     * 0.25;
+        newPos[dst + 1] = (ay + by + facePos[f0 + 1] + facePos[f1 + 1]) * 0.25;
+        newPos[dst + 2] = (az + bz + facePos[f0 + 2] + facePos[f1 + 2]) * 0.25;
+      }
+    }
+
+    // 4) Update original vertices at [0 .. vCount)
+    for (let vi = 0; vi < vCount; vi++) {
+      const vo = vi * 3;
+      newUv[vi * 2] = uvs[vi * 2];
+      newUv[vi * 2 + 1] = uvs[vi * 2 + 1];
+
+      if (simpleMode) {
+        newPos[vo] = positions[vo]; newPos[vo + 1] = positions[vo + 1]; newPos[vo + 2] = positions[vo + 2];
+        continue;
+      }
+
+      const incEdges = vertEdges[vi];
+      const incFaces = vertFaces[vi];
+      const n = incEdges.length;
+      if (n === 0 || incFaces.length === 0) {
+        newPos[vo] = positions[vo]; newPos[vo + 1] = positions[vo + 1]; newPos[vo + 2] = positions[vo + 2];
+        continue;
+      }
+
+      // Check boundary edges incident to vi
+      const bNeighbors = [];
+      for (let i = 0; i < n; i++) {
+        const e = incEdges[i];
+        if (e.faces.length === 1) bNeighbors.push(e.a === vi ? e.b : e.a);
+      }
+
+      if (bNeighbors.length > 0) {
+        if (bNeighbors.length === 2) {
+          const n0 = bNeighbors[0] * 3, n1 = bNeighbors[1] * 3;
+          newPos[vo]     = (positions[n0]     + 6 * positions[vo]     + positions[n1])     * 0.125;
+          newPos[vo + 1] = (positions[n0 + 1] + 6 * positions[vo + 1] + positions[n1 + 1]) * 0.125;
+          newPos[vo + 2] = (positions[n0 + 2] + 6 * positions[vo + 2] + positions[n1 + 2]) * 0.125;
+        } else {
+          // Corner vertex on boundary -> pin sharp
+          newPos[vo] = positions[vo]; newPos[vo + 1] = positions[vo + 1]; newPos[vo + 2] = positions[vo + 2];
+        }
+      } else {
+        // Interior Catmull-Clark rule: (Q + 2R + (n - 3)V) / n
+        let qx = 0, qy = 0, qz = 0;
+        const fn = incFaces.length;
+        for (let i = 0; i < fn; i++) {
+          const fo = incFaces[i] * 3;
+          qx += facePos[fo]; qy += facePos[fo + 1]; qz += facePos[fo + 2];
+        }
+        qx /= fn; qy /= fn; qz /= fn;
+
+        let rx = 0, ry = 0, rz = 0;
+        for (let i = 0; i < n; i++) {
+          const e = incEdges[i];
+          rx += (positions[e.a * 3]     + positions[e.b * 3])     * 0.5;
+          ry += (positions[e.a * 3 + 1] + positions[e.b * 3 + 1]) * 0.5;
+          rz += (positions[e.a * 3 + 2] + positions[e.b * 3 + 2]) * 0.5;
+        }
+        rx /= n; ry /= n; rz /= n;
+
+        newPos[vo]     = (qx + 2 * rx + (n - 3) * positions[vo])     / n;
+        newPos[vo + 1] = (qy + 2 * ry + (n - 3) * positions[vo + 1]) / n;
+        newPos[vo + 2] = (qz + 2 * rz + (n - 3) * positions[vo + 2]) / n;
+      }
+    }
+
+    // 5) Build subdivided quads
+    const newPolys = [];
+    for (let f = 0; f < fCount; f++) {
+      const poly = polygons[f];
+      const n = poly.length;
+      const fpIdx = vCount + f;
+      for (let i = 0; i < n; i++) {
+        const cur = poly[i];
+        const nxt = poly[(i + 1) % n];
+        const prv = poly[(i + n - 1) % n];
+        const k1 = (cur < nxt ? cur : nxt) * 4294967296 + (cur < nxt ? nxt : cur);
+        const k0 = (prv < cur ? prv : cur) * 4294967296 + (prv < cur ? cur : prv);
+        const eNext = edgeStart + edgeMap.get(k1).idx;
+        const ePrev = edgeStart + edgeMap.get(k0).idx;
+        newPolys.push([cur, eNext, fpIdx, ePrev]);
+      }
+    }
+
+    return { positions: newPos, uvs: newUv, polygons: newPolys };
+  }
+
+  function applySolidify(positions, uvs, polygons, thickness, offsetFactor) {
+    if (!thickness || Math.abs(thickness) < 1e-5 || polygons.length === 0) {
+      return { positions, uvs, polygons };
+    }
+    const vCount = positions.length / 3;
+    const vNorms = new Float32Array(vCount * 3);
+    const edgeCount = new Map();
+
+    for (const poly of polygons) {
+      if (poly.length < 3) continue;
+      const a = poly[0] * 3, b = poly[1] * 3, c = poly[2] * 3;
+      const e1x = positions[b] - positions[a], e1y = positions[b + 1] - positions[a + 1], e1z = positions[b + 2] - positions[a + 2];
+      const e2x = positions[c] - positions[a], e2y = positions[c + 1] - positions[a + 1], e2z = positions[c + 2] - positions[a + 2];
+      const nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
+      for (let i = 0; i < poly.length; i++) {
+        const vi = poly[i];
+        vNorms[vi * 3] += nx; vNorms[vi * 3 + 1] += ny; vNorms[vi * 3 + 2] += nz;
+        const vj = poly[(i + 1) % poly.length];
+        const lo = vi < vj ? vi : vj, hi = vi < vj ? vj : vi;
+        const k = lo * 4294967296 + hi;
+        const entry = edgeCount.get(k);
+        if (!entry) edgeCount.set(k, { a: vi, b: vj, count: 1 });
+        else entry.count++;
+      }
+    }
+
+    const newPos = new Float32Array(vCount * 6);
+    const newUv = new Float32Array(vCount * 4);
+    newPos.set(positions, 0);
+    newUv.set(uvs, 0);
+    newUv.set(uvs, vCount * 2);
+
+    const shift = -thickness * (1 - (offsetFactor ?? -1)) * 0.5;
+    for (let i = 0; i < vCount; i++) {
+      const o = i * 3;
+      const l = Math.hypot(vNorms[o], vNorms[o + 1], vNorms[o + 2]) || 1;
+      const d = (shift === 0 ? -thickness : shift);
+      newPos[(vCount + i) * 3]     = positions[o]     + (vNorms[o] / l)     * d;
+      newPos[(vCount + i) * 3 + 1] = positions[o + 1] + (vNorms[o + 1] / l) * d;
+      newPos[(vCount + i) * 3 + 2] = positions[o + 2] + (vNorms[o + 2] / l) * d;
+    }
+
+    const newPolys = polygons.slice();
+    for (const poly of polygons) {
+      const rev = [];
+      for (let i = poly.length - 1; i >= 0; i--) rev.push(vCount + poly[i]);
+      newPolys.push(rev);
+    }
+    for (const e of edgeCount.values()) {
+      if (e.count === 1) {
+        newPolys.push([e.a, vCount + e.a, vCount + e.b, e.b]);
+      }
+    }
+    return { positions: newPos, uvs: newUv, polygons: newPolys };
+  }
+
+  function computeAngleSplitGeometry(positions, uvs, triList, angleDeg) {
+    const triCount = triList.length / 3;
+    const cosThresh = Math.cos((angleDeg * Math.PI) / 180);
+    const faceNormals = new Float32Array(triCount * 3);
+    const vCount = positions.length / 3;
+    const vertTris = Array.from({ length: vCount }, () => []);
+
+    for (let t = 0; t < triCount; t++) {
+      const a = triList[t * 3], b = triList[t * 3 + 1], c = triList[t * 3 + 2];
+      const e1x = positions[b * 3] - positions[a * 3], e1y = positions[b * 3 + 1] - positions[a * 3 + 1], e1z = positions[b * 3 + 2] - positions[a * 3 + 2];
+      const e2x = positions[c * 3] - positions[a * 3], e2y = positions[c * 3 + 1] - positions[a * 3 + 1], e2z = positions[c * 3 + 2] - positions[a * 3 + 2];
+      let nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
+      const l = Math.hypot(nx, ny, nz) || 1;
+      faceNormals[t * 3] = nx / l; faceNormals[t * 3 + 1] = ny / l; faceNormals[t * 3 + 2] = nz / l;
+      vertTris[a].push(t); vertTris[b].push(t); vertTris[c].push(t);
+    }
+
+    const outVertCount = triList.length;
+    const outPos = new Float32Array(outVertCount * 3);
+    const outNorm = new Float32Array(outVertCount * 3);
+    const outUv = new Float32Array(outVertCount * 2);
+    const outIdx = outVertCount <= 65535 ? new Uint16Array(outVertCount) : new Uint32Array(outVertCount);
+
+    for (let t = 0; t < triCount; t++) {
+      const fnx = faceNormals[t * 3], fny = faceNormals[t * 3 + 1], fnz = faceNormals[t * 3 + 2];
+      for (let k = 0; k < 3; k++) {
+        const idx = t * 3 + k;
+        const vi = triList[idx];
+        outPos[idx * 3] = positions[vi * 3];
+        outPos[idx * 3 + 1] = positions[vi * 3 + 1];
+        outPos[idx * 3 + 2] = positions[vi * 3 + 2];
+        outUv[idx * 2] = uvs[vi * 2];
+        outUv[idx * 2 + 1] = uvs[vi * 2 + 1];
+
+        let sx = 0, sy = 0, sz = 0;
+        const list = vertTris[vi];
+        for (let j = 0; j < list.length; j++) {
+          const ot = list[j];
+          const onx = faceNormals[ot * 3], ony = faceNormals[ot * 3 + 1], onz = faceNormals[ot * 3 + 2];
+          if (fnx * onx + fny * ony + fnz * onz >= cosThresh) {
+            sx += onx; sy += ony; sz += onz;
+          }
+        }
+        const sl = Math.hypot(sx, sy, sz) || 1;
+        outNorm[idx * 3] = sx / sl; outNorm[idx * 3 + 1] = sy / sl; outNorm[idx * 3 + 2] = sz / sl;
+        outIdx[idx] = idx;
+      }
+    }
+    return { positions: outPos, normals: outNorm, uvs: outUv, indices: outIdx };
+  }
+
+  function extractMesh(reader, meBlock, matIndexByPtr, fastFan, maxTriangles, modPlan, tier) {
     const name = stripIDPrefix(reader.readCString(meBlock.dataOffset, 'Mesh', ['id', 'name']) || 'Mesh');
     const totVert = reader.readI32(meBlock.dataOffset, 'Mesh', ['totvert']) || 0;
     const totPoly = reader.readI32(meBlock.dataOffset, 'Mesh', ['totpoly'])
@@ -522,7 +797,7 @@
       if (matIndexByPtr.has(firstPtr)) defaultMaterialIndex = matIndexByPtr.get(firstPtr);
     }
 
-    // 1) Positions: Blender 4.0+ CustomData "position" (CD_PROP_FLOAT3 = 48) OR legacy Mesh.mvert (MVert.co)
+    // 1) Positions
     let positions = null;
     const posBlock = findCustomDataLayer(reader, meBlock.dataOffset, 'vdata', 'position', 48);
     if (posBlock) {
@@ -552,7 +827,7 @@
     }
     if (!positions || positions.length < 9) return null;
 
-    // 2) Loop corners: Blender 4.0+ ".corner_vert" (CD_PROP_INT32 = 11) OR legacy mloop -> MLoop.v
+    // 2) Loop corners
     let corners = null;
     const cvBlock = findCustomDataLayer(reader, meBlock.dataOffset, 'ldata', '.corner_vert', 11);
     if (cvBlock) {
@@ -577,8 +852,8 @@
     if (!corners || corners.length < 3) return null;
 
     // 3) Optional UV map
-    const vertCount = positions.length / 3;
-    const uvs = new Float32Array(vertCount * 2);
+    const baseVertCount = positions.length / 3;
+    let uvs = new Float32Array(baseVertCount * 2);
     const uvBlock = findCustomDataLayer(reader, meBlock.dataOffset, 'ldata', null, 49)
       || findCustomDataLayer(reader, meBlock.dataOffset, 'ldata', null, 16);
     if (uvBlock) {
@@ -587,7 +862,7 @@
       const count = Math.min(corners.length, Math.floor(uvBlock.size / Math.max(8, stride)));
       for (let i = 0; i < count; i++) {
         const vi = corners[i];
-        if (vi >= 0 && vi < vertCount) {
+        if (vi >= 0 && vi < baseVertCount) {
           const o = uvBlock.dataOffset + i * stride;
           uvs[vi * 2] = reader.dv.getFloat32(o, reader.le);
           uvs[vi * 2 + 1] = 1.0 - reader.dv.getFloat32(o + 4, reader.le);
@@ -595,18 +870,24 @@
       }
     }
 
-    // 4) Polygons: face_offset_indices / poly_offset_indices OR legacy mpoly
-    const triList = [];
+    // 4) Collect raw polygons (needed for genuine quad-based Catmull-Clark Subdivision!)
+    let polygons = [];
     let foPtr = reader.readPtr(meBlock.dataOffset, 'Mesh', ['face_offset_indices']);
     if (foPtr === 0n) foPtr = reader.readPtr(meBlock.dataOffset, 'Mesh', ['poly_offset_indices']);
     if (foPtr !== 0n && reader.blocksByPtr.has(foPtr)) {
       const foBlock = reader.blocksByPtr.get(foPtr);
       const polyCount = Math.min(totPoly, Math.max(0, Math.floor(foBlock.size / 4) - 1));
       for (let p = 0; p < polyCount; p++) {
-        if (triList.length / 3 >= maxTriangles) break;
         const s = reader.dv.getInt32(foBlock.dataOffset + p * 4, reader.le);
         const e = reader.dv.getInt32(foBlock.dataOffset + (p + 1) * 4, reader.le);
-        triangulatePolygon(s, e - s, corners, positions, fastFan, triList);
+        if (e - s >= 3 && s >= 0 && e <= corners.length) {
+          const poly = [];
+          for (let k = s; k < e; k++) {
+            const vi = corners[k];
+            if (vi >= 0 && vi < baseVertCount) poly.push(vi);
+          }
+          if (poly.length >= 3) polygons.push(poly);
+        }
       }
     } else {
       const mpPtr = reader.readPtr(meBlock.dataOffset, 'Mesh', ['mpoly']);
@@ -617,65 +898,126 @@
       if (mpBlock && mpStruct && startF && totF) {
         const polyCount = Math.min(totPoly, Math.floor(mpBlock.size / Math.max(1, mpStruct.size)));
         for (let p = 0; p < polyCount; p++) {
-          if (triList.length / 3 >= maxTriangles) break;
           const base = mpBlock.dataOffset + p * mpStruct.size;
           const s = reader.dv.getInt32(base + startF.offset, reader.le);
           const c = reader.dv.getInt32(base + totF.offset, reader.le);
-          triangulatePolygon(s, c, corners, positions, fastFan, triList);
+          if (c >= 3 && s >= 0 && s + c <= corners.length) {
+            const poly = [];
+            for (let k = s; k < s + c; k++) {
+              const vi = corners[k];
+              if (vi >= 0 && vi < baseVertCount) poly.push(vi);
+            }
+            if (poly.length >= 3) polygons.push(poly);
+          }
         }
+      }
+    }
+    if (polygons.length === 0) return null;
+
+    // 4b) Evaluate Live Mesh Modifiers in stack order (Subsurf & Solidify)
+    if (modPlan && modPlan.meshOps && modPlan.meshOps.length > 0) {
+      const maxSubdivLevel = (tier && tier.id === 'fourGB') ? 2 : 3;
+      const maxSubdivPolys = (tier && tier.id === 'fourGB') ? 120000 : 350000;
+      for (const op of modPlan.meshOps) {
+        if (op.kind === 'subsurf') {
+          const iters = Math.min(Math.max(0, op.levels), maxSubdivLevel);
+          for (let s = 0; s < iters; s++) {
+            if (polygons.length * 4 > maxSubdivPolys) break;
+            const res = catmullClarkSubdivideOnce(positions, uvs, polygons, op.simple);
+            positions = res.positions; uvs = res.uvs; polygons = res.polygons;
+          }
+        } else if (op.kind === 'solidify') {
+          if (polygons.length * 2 <= maxSubdivPolys) {
+            const res = applySolidify(positions, uvs, polygons, op.thickness, op.offset);
+            positions = res.positions; uvs = res.uvs; polygons = res.polygons;
+          }
+        }
+      }
+    }
+
+    // 5) Triangulate resulting polygons
+    const triList = [];
+    for (let p = 0; p < polygons.length; p++) {
+      if (triList.length / 3 >= maxTriangles) break;
+      const poly = polygons[p];
+      if (poly.length === 3) {
+        triList.push(poly[0], poly[1], poly[2]);
+      } else if (poly.length === 4 || fastFan) {
+        for (let k = 1; k < poly.length - 1; k++) triList.push(poly[0], poly[k], poly[k + 1]);
+      } else {
+        triangulatePolygon(0, poly.length, poly, positions, false, triList);
       }
     }
     if (triList.length < 3) return null;
 
-    const indices = vertCount <= 65535 ? new Uint16Array(triList) : new Uint32Array(triList);
+    let finalPos = positions;
+    let finalUv = uvs;
+    let finalNorm;
+    let indices;
 
-    // 5) Compute smooth vertex normals + bounds
-    const normals = new Float32Array(positions.length);
-    for (let i = 0; i < indices.length; i += 3) {
-      const a = indices[i] * 3, b = indices[i + 1] * 3, c = indices[i + 2] * 3;
-      const e1x = positions[b] - positions[a], e1y = positions[b + 1] - positions[a + 1], e1z = positions[b + 2] - positions[a + 2];
-      const e2x = positions[c] - positions[a], e2y = positions[c + 1] - positions[a + 1], e2z = positions[c + 2] - positions[a + 2];
-      const nx = e1y * e2z - e1z * e2y;
-      const ny = e1z * e2x - e1x * e2z;
-      const nz = e1x * e2y - e1y * e2x;
-      normals[a] += nx; normals[a + 1] += ny; normals[a + 2] += nz;
-      normals[b] += nx; normals[b + 1] += ny; normals[b + 2] += nz;
-      normals[c] += nx; normals[c + 1] += ny; normals[c + 2] += nz;
+    // 6) Compute normals (Smooth by Angle split normals OR smooth vertex normals)
+    if (modPlan && modPlan.smoothByAngleDeg && triList.length <= 360000) {
+      const split = computeAngleSplitGeometry(positions, uvs, triList, modPlan.smoothByAngleDeg);
+      finalPos = split.positions;
+      finalNorm = split.normals;
+      finalUv = split.uvs;
+      indices = split.indices;
+    } else {
+      const vertCount = positions.length / 3;
+      indices = vertCount <= 65535 ? new Uint16Array(triList) : new Uint32Array(triList);
+      finalNorm = new Float32Array(positions.length);
+      for (let i = 0; i < indices.length; i += 3) {
+        const a = indices[i] * 3, b = indices[i + 1] * 3, c = indices[i + 2] * 3;
+        const e1x = positions[b] - positions[a], e1y = positions[b + 1] - positions[a + 1], e1z = positions[b + 2] - positions[a + 2];
+        const e2x = positions[c] - positions[a], e2y = positions[c + 1] - positions[a + 1], e2z = positions[c + 2] - positions[a + 2];
+        const nx = e1y * e2z - e1z * e2y;
+        const ny = e1z * e2x - e1x * e2z;
+        const nz = e1x * e2y - e1y * e2x;
+        finalNorm[a] += nx; finalNorm[a + 1] += ny; finalNorm[a + 2] += nz;
+        finalNorm[b] += nx; finalNorm[b + 1] += ny; finalNorm[b + 2] += nz;
+        finalNorm[c] += nx; finalNorm[c + 1] += ny; finalNorm[c + 2] += nz;
+      }
+      for (let i = 0; i < vertCount; i++) {
+        const o = i * 3;
+        const nl = Math.hypot(finalNorm[o], finalNorm[o + 1], finalNorm[o + 2]);
+        if (nl > 1e-6) { finalNorm[o] /= nl; finalNorm[o + 1] /= nl; finalNorm[o + 2] /= nl; }
+        else { finalNorm[o] = 0; finalNorm[o + 1] = 0; finalNorm[o + 2] = 1; }
+      }
     }
 
+    const finalVertCount = finalPos.length / 3;
     const bMin = [Infinity, Infinity, Infinity];
     const bMax = [-Infinity, -Infinity, -Infinity];
-    for (let i = 0; i < vertCount; i++) {
+    for (let i = 0; i < finalVertCount; i++) {
       const o = i * 3;
-      const x = positions[o], y = positions[o + 1], z = positions[o + 2];
+      const x = finalPos[o], y = finalPos[o + 1], z = finalPos[o + 2];
       if (x < bMin[0]) bMin[0] = x; if (x > bMax[0]) bMax[0] = x;
       if (y < bMin[1]) bMin[1] = y; if (y > bMax[1]) bMax[1] = y;
       if (z < bMin[2]) bMin[2] = z; if (z > bMax[2]) bMax[2] = z;
-      const nl = Math.hypot(normals[o], normals[o + 1], normals[o + 2]);
-      if (nl > 1e-6) {
-        normals[o] /= nl; normals[o + 1] /= nl; normals[o + 2] /= nl;
-      } else {
-        normals[o] = 0; normals[o + 1] = 0; normals[o + 2] = 1;
-      }
     }
 
     return {
       name,
-      positions,
-      normals,
-      uvs,
+      positions: finalPos,
+      normals: finalNorm,
+      uvs: finalUv,
       indices,
       boundsMin: bMin,
       boundsMax: bMax,
       defaultMaterialIndex,
-      vertexCount: vertCount,
+      vertexCount: finalVertCount,
       triangleCount: indices.length / 3
     };
   }
 
-  function extractModifiers(reader, obBlock, objectName) {
-    const list = [];
+  function extractModifiers(reader, obBlock, objectName, evaluateLive) {
+    const unsupported = [];
+    const evaluated = [];
     const mirrorAxes = [];
+    const arrayMods = [];
+    const meshOps = [];
+    let smoothByAngleDeg = 0;
+
     let modPtr = reader.readPtr(obBlock.dataOffset, 'Object', ['modifiers', 'first']);
     let guard = 0;
     while (modPtr !== 0n && guard++ < 32) {
@@ -692,28 +1034,75 @@
         ?? 1;
       const realtimeEnabled = (mode & 1) !== 0;
 
-      if (structName === 'MirrorModifierData' && realtimeEnabled) {
-        const flag = reader.readI16(modBlock.dataOffset, 'MirrorModifierData', ['flag']) || 0;
-        const mirrorObPtr = reader.readPtr(modBlock.dataOffset, 'MirrorModifierData', ['mirror_ob']);
-        mirrorAxes.push({
-          x: (flag & 8) !== 0,
-          y: (flag & 16) !== 0,
-          z: (flag & 32) !== 0,
-          mirrorObPtr
-        });
-      } else if (realtimeEnabled) {
-        list.push({
-          objectName,
-          modifierName: modName,
-          modifierType: structName.replace(/ModifierData$/, '') || 'Modifier'
-        });
+      if (realtimeEnabled) {
+        if (evaluateLive && structName === 'MirrorModifierData') {
+          const flag = reader.readI16(modBlock.dataOffset, 'MirrorModifierData', ['flag']) || 0;
+          const mirrorObPtr = reader.readPtr(modBlock.dataOffset, 'MirrorModifierData', ['mirror_ob']);
+          mirrorAxes.push({
+            x: (flag & 8) !== 0,
+            y: (flag & 16) !== 0,
+            z: (flag & 32) !== 0,
+            mirrorObPtr
+          });
+          evaluated.push({ objectName, modifierName: modName, modifierType: 'Mirror' });
+        } else if (evaluateLive && structName === 'SubsurfModifierData') {
+          const levels = reader.readI16(modBlock.dataOffset, 'SubsurfModifierData', ['levels']) ?? 1;
+          const subdivType = reader.readI16(modBlock.dataOffset, 'SubsurfModifierData', ['subdivType']) ?? 0;
+          if (levels > 0) {
+            meshOps.push({ kind: 'subsurf', levels, simple: subdivType === 1 });
+            evaluated.push({ objectName, modifierName: modName, modifierType: `Subsurf L${levels}` });
+          }
+        } else if (evaluateLive && structName === 'SolidifyModifierData') {
+          const thickness = reader.readF32(modBlock.dataOffset, 'SolidifyModifierData', ['offset']) ?? 0.02;
+          const offsetFac = reader.readF32(modBlock.dataOffset, 'SolidifyModifierData', ['offset_fac']) ?? -1.0;
+          meshOps.push({ kind: 'solidify', thickness, offset: offsetFac });
+          evaluated.push({ objectName, modifierName: modName, modifierType: 'Solidify' });
+        } else if (evaluateLive && structName === 'ArrayModifierData') {
+          const count = reader.readI32(modBlock.dataOffset, 'ArrayModifierData', ['count']) ?? 1;
+          const offsetType = reader.readI32(modBlock.dataOffset, 'ArrayModifierData', ['offset_type']) ?? 2;
+          const scale = reader.readF32Array(modBlock.dataOffset, 'ArrayModifierData', ['scale'], 3) || new Float32Array([1, 0, 0]);
+          const constant = reader.readF32Array(modBlock.dataOffset, 'ArrayModifierData', ['offset'], 3) || new Float32Array([0, 0, 0]);
+          if (count > 1) {
+            arrayMods.push({ count: Math.min(count, 32), offsetType, scale, constant });
+            evaluated.push({ objectName, modifierName: modName, modifierType: `Array ×${count}` });
+          }
+        } else if (evaluateLive && structName === 'NodesModifierData') {
+          const ngPtr = reader.readPtr(modBlock.dataOffset, 'NodesModifierData', ['node_group']);
+          const ngName = (ngPtr !== 0n && reader.blocksByPtr.has(ngPtr))
+            ? (reader.readCString(reader.blocksByPtr.get(ngPtr).dataOffset, 'bNodeTree', ['id', 'name']) || '')
+            : '';
+          if (/Smooth by Angle/i.test(ngName) || /Smooth by Angle/i.test(modName)) {
+            smoothByAngleDeg = 30;
+            evaluated.push({ objectName, modifierName: modName, modifierType: 'Smooth by Angle' });
+          } else {
+            unsupported.push({
+              objectName,
+              modifierName: modName,
+              modifierType: ngName ? `GeoNodes (${stripIDPrefix(ngName)})` : 'GeoNodes'
+            });
+          }
+        } else {
+          unsupported.push({
+            objectName,
+            modifierName: modName,
+            modifierType: structName.replace(/ModifierData$/, '') || 'Modifier'
+          });
+        }
       }
 
       modPtr = reader.readPtr(modBlock.dataOffset, structName, ['modifier', 'next'])
         || reader.readPtr(modBlock.dataOffset, structName, ['next'])
         || reader.readPtr(modBlock.dataOffset, 'ModifierData', ['next']);
     }
-    return { diagnostics: list, mirrorAxes };
+
+    const sig = meshOps.map(o => `${o.kind}:${o.levels || o.thickness}:${o.simple ? 1 : 0}`).join('|') + `|sba:${smoothByAngleDeg}`;
+    return {
+      diagnostics: unsupported,
+      evaluatedModifiers: evaluated,
+      mirrorAxes,
+      arrayMods,
+      modPlan: { meshOps, smoothByAngleDeg, sig }
+    };
   }
 
   function buildCollectionInfo(reader) {
@@ -961,6 +1350,8 @@
     const allMax = [-Infinity, -Infinity, -Infinity];
     const respectVis = options.respectViewportVisibility !== false;
     const fastFan = !!options.fastFanTriangulation;
+    const evaluateModifiers = options.evaluateModifiers !== false;
+    const evaluatedModifiers = [];
 
     function expandBounds(lo, hi, mat, targetMin, targetMax) {
       for (let cx = 0; cx < 2; cx++) for (let cy = 0; cy < 2; cy++) for (let cz = 0; cz < 2; cz++) {
@@ -987,8 +1378,18 @@
       const isViewportVisible = ((restrictFlag & 1) === 0) && !isCollHidden;
       const obmat = worldMatrices.get(obBlock.oldPtr)
         || new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
-      const { diagnostics: mods, mirrorAxes } = extractModifiers(reader, obBlock, objName);
-      if (isViewportVisible) unappliedModifiers.push(...mods);
+      const {
+        diagnostics: mods,
+        evaluatedModifiers: evalMods,
+        mirrorAxes,
+        arrayMods,
+        modPlan
+      } = extractModifiers(reader, obBlock, objName, evaluateModifiers);
+
+      if (isViewportVisible) {
+        unappliedModifiers.push(...mods);
+        evaluatedModifiers.push(...evalMods);
+      }
 
       let objMatIdx = 0;
       const matSlotPtr = reader.readPtr(obBlock.dataOffset, 'Object', ['mat']);
@@ -1003,16 +1404,17 @@
       if (obType === 1) { // Mesh
         let meshIdx = null;
         if (dataPtr !== 0n) {
-          if (meshIndexByPtr.has(dataPtr)) {
-            meshIdx = meshIndexByPtr.get(dataPtr);
+          const meshKey = `${dataPtr}_${modPlan.sig}`;
+          if (meshIndexByPtr.has(meshKey)) {
+            meshIdx = meshIndexByPtr.get(meshKey);
           } else if (reader.blocksByPtr.has(dataPtr)) {
             if (accTris < tier.maxTriangles) {
-              const mesh = extractMesh(reader, reader.blocksByPtr.get(dataPtr), matIndexByPtr, fastFan, tier.maxTriangles - accTris);
+              const mesh = extractMesh(reader, reader.blocksByPtr.get(dataPtr), matIndexByPtr, fastFan, tier.maxTriangles - accTris, modPlan, tier);
               if (mesh) {
                 accTris += mesh.triangleCount;
                 meshIdx = meshes.length;
                 meshes.push(mesh);
-                meshIndexByPtr.set(dataPtr, meshIdx);
+                meshIndexByPtr.set(meshKey, meshIdx);
               }
             } else {
               cappedByRAMTier = true;
@@ -1020,7 +1422,7 @@
           }
         }
 
-        // Build primary + zero-cost Mirror modifier instances (sharing the same meshIdx!)
+        // Build primary + zero-cost Mirror & Array modifier instances (sharing the same meshIdx!)
         const instanceTransforms = [obmat];
         for (const mir of mirrorAxes) {
           const axes = [];
@@ -1040,6 +1442,25 @@
                 instanceTransforms.push(mat4MulCol(mirMat, instanceTransforms[k]));
               } else {
                 instanceTransforms.push(mat4MulCol(instanceTransforms[k], scaleM));
+              }
+            }
+          }
+        }
+
+        if (arrayMods.length > 0 && meshIdx !== null) {
+          const m = meshes[meshIdx];
+          const dimX = m.boundsMax[0] - m.boundsMin[0];
+          const dimY = m.boundsMax[1] - m.boundsMin[1];
+          const dimZ = m.boundsMax[2] - m.boundsMin[2];
+          for (const arr of arrayMods) {
+            const dx = ((arr.offsetType & 2) ? dimX * arr.scale[0] : 0) + ((arr.offsetType & 1) ? arr.constant[0] : 0);
+            const dy = ((arr.offsetType & 2) ? dimY * arr.scale[1] : 0) + ((arr.offsetType & 1) ? arr.constant[1] : 0);
+            const dz = ((arr.offsetType & 2) ? dimZ * arr.scale[2] : 0) + ((arr.offsetType & 1) ? arr.constant[2] : 0);
+            const curLen = instanceTransforms.length;
+            for (let step = 1; step < arr.count && instanceTransforms.length < 64; step++) {
+              const tMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, dx * step, dy * step, dz * step, 1]);
+              for (let k = 0; k < curLen && instanceTransforms.length < 64; k++) {
+                instanceTransforms.push(mat4MulCol(instanceTransforms[k], tMat));
               }
             }
           }
@@ -1065,7 +1486,8 @@
           meshIndex: meshIdx,
           materialIndex: objMatIdx,
           isVisible: visibleNow,
-          modifiers: mods
+          modifiers: mods,
+          evaluatedModifiers: evalMods
         });
       } else if (obType === 11) { // Camera
         const px = obmat[12], py = obmat[13], pz = obmat[14];
@@ -1123,6 +1545,7 @@
       objects,
       cameras,
       unappliedModifiers,
+      evaluatedModifiers,
       sceneBoundsMin: sceneMin,
       sceneBoundsMax: sceneMax
     };
